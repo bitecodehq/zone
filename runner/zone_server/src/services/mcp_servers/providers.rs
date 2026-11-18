@@ -4,7 +4,10 @@
 //! `--strict-mcp-config` and codex is given its servers as `-c` overrides, so each run attaches
 //! what Zone configured and nothing else. Importing such a server into the organization layer is
 //! what makes its tools available, and this module is the reading half: it parses what each agent
-//! keeps in the home Zone would point it at, in the shape the create route takes.
+//! keeps in the home Zone would point it at, in the shape the create route takes. For Claude
+//! Code that means both scopes it writes to: the servers beside each other at the top of
+//! `.claude.json`, and the ones under the project they were added in, which is where
+//! `claude mcp add` puts a server unless it is told `-s user`.
 //!
 //! Only a provider the organization is connected to is read. Nothing here connects to a server,
 //! stores anything, or quotes a value out of a document: a value in the wrong place may still be
@@ -38,6 +41,8 @@ use super::transport::Transport;
 const CLAUDE_DOCUMENT: &str = ".claude.json";
 /// Claude Code's settings file, which may carry `mcpServers` as well.
 const CLAUDE_SETTINGS: &str = "settings.json";
+/// The settings Claude Code keeps for this machine alone, beside the shared ones.
+const CLAUDE_LOCAL_SETTINGS: &str = "settings.local.json";
 /// The directory Claude Code keeps its state in with `CLAUDE_CONFIG_DIR` unset.
 const CLAUDE_DIRECTORY: &str = ".claude";
 /// Codex keeps everything, its servers included, in its home.
@@ -53,6 +58,12 @@ const HOST_HOME: &str = "ZONE_AGENT_HOST_HOME";
 /// The keys each agent's document holds its servers under, in the order they are looked for.
 const CLAUDE_KEYS: [&str; 2] = ["mcpServers", "servers"];
 const CODEX_KEYS: [&str; 1] = ["mcp_servers"];
+
+/// Where Claude Code keeps the servers a person added at its default scope: not beside the
+/// user-scope ones, but under the directory they were added in, in the same document. Most of
+/// what a person has configured is here, because `claude mcp add` puts it here unless told
+/// `-s user`.
+const CLAUDE_PROJECTS: &str = "projects";
 
 /// Codex turns a server off with `enabled`, Claude Code with `disabled`.
 const ENABLED: &str = "enabled";
@@ -74,6 +85,10 @@ const CARRIED: [&str; 11] = [
     DISABLED,
     ENABLED,
 ];
+
+const UNREADABLE_PROJECTS: &str = "`projects` is not a map of directories";
+const UNREADABLE_PROJECT: &str =
+    "a project configures `mcpServers` as something other than a map of servers";
 
 const NOT_AN_ENTRY: &str = "the entry is not an object";
 const UNREADABLE: &str = "the entry could not be read";
@@ -236,6 +251,7 @@ fn in_directory(agent: AgentKind, directory: &Path) -> Vec<PathBuf> {
         AgentKind::Claude => vec![
             directory.join(CLAUDE_DOCUMENT),
             directory.join(CLAUDE_SETTINGS),
+            directory.join(CLAUDE_LOCAL_SETTINGS),
         ],
         AgentKind::Codex => vec![directory.join(CODEX_DOCUMENT)],
         _ => Vec::new(),
@@ -277,15 +293,26 @@ fn reading(document: &Path) -> ProviderServers {
         Err(error) => return failed(format!("{name} could not be read: {error}")),
     };
     match entries(document, &text) {
-        Ok(entries) => servers(&entries),
+        Ok((entries, errors)) => {
+            let mut found = servers(&entries);
+            found
+                .errors
+                .extend(errors.into_iter().map(|error| format!("{name}: {error}")));
+            found
+        }
         Err(message) => failed(format!("{name}: {message}")),
     }
 }
 
-/// The entries `text` holds under the key its agent keeps servers at, keyed by server name, or
-/// why it holds none that could be read. A document in the agent's own format that configures no
-/// servers at all has no entries and is no error.
-fn entries(document: &Path, text: &str) -> Result<Map<String, Value>, String> {
+/// The entries `text` holds under the key its agent keeps servers at, keyed by server name, with
+/// a sentence for each part of it that could not be read, or why the document holds none at all.
+/// A document in the agent's own format that configures no servers has no entries and is no
+/// error.
+///
+/// A Claude Code document holds servers in two places: beside each other at the top level, which
+/// is the user scope, and under each project the person added one in. Both are read, the user
+/// scope first, so that a name is read from where `claude` itself would read it.
+fn entries(document: &Path, text: &str) -> Result<(Map<String, Value>, Vec<String>), String> {
     let toml = document
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case(std::ffi::OsStr::new("toml")));
@@ -300,6 +327,17 @@ fn entries(document: &Path, text: &str) -> Result<Map<String, Value>, String> {
             serde_json::from_str(text).map_err(|_| "the file is not valid JSON".to_string())?;
         (parsed, &CLAUDE_KEYS)
     };
+    let mut entries = at_key(&parsed, keys)?.unwrap_or_default();
+    let mut errors = Vec::new();
+    if !toml {
+        scoped(&parsed, &mut entries, &mut errors);
+    }
+    Ok((entries, errors))
+}
+
+/// The servers `parsed` holds at the first of `keys` it has at all, or `None` when it has none of
+/// them, which is what a document with nothing configured looks like.
+fn at_key(parsed: &Value, keys: &[&str]) -> Result<Option<Map<String, Value>>, String> {
     for key in keys {
         let Some(servers) = parsed.get(key) else {
             continue;
@@ -307,9 +345,43 @@ fn entries(document: &Path, text: &str) -> Result<Map<String, Value>, String> {
         return servers
             .as_object()
             .cloned()
+            .map(Some)
             .ok_or_else(|| format!("`{key}` is not a map of servers"));
     }
-    Ok(Map::new())
+    Ok(None)
+}
+
+/// Every server a project in `parsed` configures, added to `entries` under its name, keeping what
+/// is already held there: the user scope first, and then the first project to name it.
+///
+/// A project is a directory on the person's own machine, so no error here names one. A `projects`
+/// entry that is not a map of servers is reported once, saying what was wrong with it and not
+/// which directory it belonged to.
+fn scoped(parsed: &Value, entries: &mut Map<String, Value>, errors: &mut Vec<String>) {
+    let Some(projects) = parsed.get(CLAUDE_PROJECTS) else {
+        return;
+    };
+    let Some(projects) = projects.as_object() else {
+        errors.push(UNREADABLE_PROJECTS.to_string());
+        return;
+    };
+    for project in projects.values() {
+        match at_key(project, &CLAUDE_KEYS) {
+            Ok(Some(servers)) => {
+                for (name, entry) in servers {
+                    if !entries.contains_key(&name) {
+                        entries.insert(name, entry);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if !errors.iter().any(|held| held == UNREADABLE_PROJECT) {
+                    errors.push(UNREADABLE_PROJECT.to_string());
+                }
+            }
+        }
+    }
 }
 
 /// Each entry as a server, or a sentence naming the entry that could not be read as one.
@@ -452,6 +524,27 @@ bearer_token_env_var = "LINEAR_TOKEN"
 command = "old-server"
 enabled = false
 "#;
+
+    const PROJECT_SCOPED: &str = r#"{
+        "mcpServers": {
+            "notes": {"command": "user-notes-server"}
+        },
+        "projects": {
+            "/home/someone/work": {
+                "allowedTools": [],
+                "mcpServers": {
+                    "notes": {"command": "project-notes-server"},
+                    "deploy": {"command": "deploy-server", "args": ["serve"]}
+                }
+            },
+            "/home/someone/side": {
+                "mcpServers": {
+                    "tickets": {"type": "http", "url": "https://mcp.example.com/tickets"}
+                }
+            },
+            "/home/someone/empty": {"allowedTools": []}
+        }
+    }"#;
 
     fn written(name: &str, text: &str) -> (TempDir, PathBuf) {
         let directory = TempDir::new().expect("a directory");
@@ -627,7 +720,11 @@ enabled = false
 
         assert_eq!(
             in_directory(AgentKind::Claude, home),
-            [home.join(CLAUDE_DOCUMENT), home.join(CLAUDE_SETTINGS)]
+            [
+                home.join(CLAUDE_DOCUMENT),
+                home.join(CLAUDE_SETTINGS),
+                home.join(CLAUDE_LOCAL_SETTINGS)
+            ]
         );
         assert_eq!(
             in_directory(AgentKind::Codex, home),
@@ -652,9 +749,11 @@ enabled = false
             [
                 home.join(CLAUDE_DIRECTORY).join(CLAUDE_DOCUMENT),
                 home.join(CLAUDE_DIRECTORY).join(CLAUDE_SETTINGS),
+                home.join(CLAUDE_DIRECTORY).join(CLAUDE_LOCAL_SETTINGS),
                 home.join(CLAUDE_DOCUMENT),
                 host.join(CLAUDE_DIRECTORY).join(CLAUDE_DOCUMENT),
                 host.join(CLAUDE_DIRECTORY).join(CLAUDE_SETTINGS),
+                host.join(CLAUDE_DIRECTORY).join(CLAUDE_LOCAL_SETTINGS),
                 host.join(CLAUDE_DOCUMENT),
             ]
         );
@@ -698,6 +797,104 @@ enabled = false
         let entry = serde_json::json!("notes-server");
 
         assert_eq!(server("notes", &entry), Err(NOT_AN_ENTRY.to_string()));
+    }
+
+    #[test]
+    fn the_servers_a_project_configures_are_read_as_well_as_the_user_s_own() {
+        let (_directory, document) = written(CLAUDE_DOCUMENT, PROJECT_SCOPED);
+
+        let read = reading(&document);
+
+        assert_eq!(
+            read.servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<&str>>(),
+            ["deploy", "notes", "tickets"]
+        );
+        assert!(read.errors.is_empty());
+        let deploy = named(&read, "deploy");
+        assert_eq!(deploy.command.as_deref(), Some("deploy-server"));
+        assert_eq!(deploy.arguments, ["serve"]);
+        assert_eq!(named(&read, "tickets").transport, Transport::Http);
+    }
+
+    #[test]
+    fn the_user_s_own_scope_names_a_server_before_any_project_does() {
+        let (_directory, document) = written(CLAUDE_DOCUMENT, PROJECT_SCOPED);
+
+        let notes = reading(&document);
+
+        assert_eq!(
+            named(&notes, "notes").command.as_deref(),
+            Some("user-notes-server")
+        );
+    }
+
+    #[test]
+    fn the_first_project_to_name_a_server_is_the_one_read() {
+        let (_directory, document) = written(
+            CLAUDE_DOCUMENT,
+            r#"{"projects": {
+                "/a": {"mcpServers": {"shared": {"command": "first-server"}}},
+                "/b": {"mcpServers": {"shared": {"command": "second-server"}}}
+            }}"#,
+        );
+
+        let read = reading(&document);
+
+        assert_eq!(read.servers.len(), 1);
+        assert_eq!(
+            named(&read, "shared").command.as_deref(),
+            Some("first-server")
+        );
+    }
+
+    #[test]
+    fn a_project_zone_could_not_read_is_reported_without_naming_the_directory() {
+        let (_directory, document) = written(
+            CLAUDE_DOCUMENT,
+            r#"{"projects": {
+                "/home/someone/private": {"mcpServers": "not a map"},
+                "/home/someone/other": {"mcpServers": "not a map either"},
+                "/home/someone/good": {"mcpServers": {"notes": {"command": "notes-server"}}}
+            }}"#,
+        );
+
+        let read = reading(&document);
+
+        assert_eq!(
+            read.errors,
+            [format!("{CLAUDE_DOCUMENT}: {UNREADABLE_PROJECT}")]
+        );
+        assert!(!read.errors.iter().any(|error| error.contains("private")));
+        assert_eq!(
+            named(&read, "notes").command.as_deref(),
+            Some("notes-server")
+        );
+    }
+
+    #[test]
+    fn projects_that_are_not_a_map_of_directories_configure_nothing_and_say_so() {
+        let (_directory, document) = written(CLAUDE_DOCUMENT, r#"{"projects": ["/a", "/b"]}"#);
+
+        let read = reading(&document);
+
+        assert!(read.servers.is_empty());
+        assert_eq!(
+            read.errors,
+            [format!("{CLAUDE_DOCUMENT}: {UNREADABLE_PROJECTS}")]
+        );
+    }
+
+    #[test]
+    fn a_codex_document_keeps_no_servers_under_a_project() {
+        let (_directory, document) = written(
+            CODEX_DOCUMENT,
+            "[projects.\"/a\"]\nmcp_servers = \"not a map\"\n",
+        );
+
+        assert_eq!(reading(&document), ProviderServers::default());
     }
 
     #[test]
