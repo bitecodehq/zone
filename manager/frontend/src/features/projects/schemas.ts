@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ReasoningEffortSchema } from '../chats/schemas';
 import { GitHubInstallationStatusSchema } from '../github/installationStatus';
 
 export const ProjectStatusSchema = z.enum(['active', 'on_hold', 'cancelled']);
@@ -24,9 +25,20 @@ export const ProjectSchema = z.object({
   updated_at: z.string(),
 });
 
+/** Kept in step with `BRIEF_CHARS` in runner/zone_server/src/routes/projects.rs. */
+export const BRIEF_MAX_CHARS = 100_000;
+
 export const AutoProjectRequestSchema = z.object({
-  brief: z.string().trim().min(1, 'Describe the project first').max(8000, 'The brief is too long'),
+  brief: z
+    .string()
+    .trim()
+    .min(1, 'Describe the project first')
+    .max(BRIEF_MAX_CHARS, 'The brief is too long'),
   model_name: z.string().optional(),
+  provider: z.string().optional(),
+  provider_model: z.string().optional(),
+  reasoning_effort: ReasoningEffortSchema.optional(),
+  task_model: z.string().optional(),
 });
 
 export const AutoProjectResponseSchema = z.object({

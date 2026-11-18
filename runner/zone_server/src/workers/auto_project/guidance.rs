@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::db::auto_projects::{self, Finding, ProjectTask};
 use crate::db::tasks::{self, TaskRow};
 
-/// Characters the brief block may take.
-pub const BRIEF_CHARS: usize = 4_000;
+/// Characters the brief block may take when no configuration says otherwise.
+/// `ZONE_AUTO_BRIEF_CHARS` moves it; see [`crate::config::AutoProjectConfig`].
+pub const BRIEF_CHARS: usize = 16_000;
 /// Characters the roadmap block may take.
 pub const ROADMAP_CHARS: usize = 2_000;
 /// Characters the review block may take.
@@ -39,7 +40,11 @@ impl Blocks {
 }
 
 /// The blocks for a task, or none when it belongs to no auto project.
-pub async fn blocks(pool: &PgPool, task: &TaskRow) -> Blocks {
+///
+/// `brief_chars` is how much of the project's brief this run's prompt may
+/// carry: the whole of a short brief, and the head of one the interview made
+/// long, with the cut named so the run knows it is reading part of a plan.
+pub async fn blocks(pool: &PgPool, task: &TaskRow, brief_chars: usize) -> Blocks {
     let project_ids = match tasks::get_task_project_ids(pool, task.id).await {
         Ok(ids) => ids,
         Err(error) => {
@@ -71,7 +76,7 @@ pub async fn blocks(pool: &PgPool, task: &TaskRow) -> Blocks {
         .flatten()
         .and_then(|row| row.reason);
     Blocks {
-        brief: brief_block(project.brief.as_ref()),
+        brief: brief_block(project.brief.as_ref(), brief_chars),
         roadmap: roadmap_block(task.id, &siblings),
         review: review_block(&findings, reason.as_deref()),
     }
@@ -79,7 +84,7 @@ pub async fn blocks(pool: &PgPool, task: &TaskRow) -> Blocks {
 
 /// The brief as prose: one line per top-level key, nested values flattened,
 /// cut at the budget with the cut named.
-pub fn brief_block(brief: Option<&Value>) -> String {
+pub fn brief_block(brief: Option<&Value>, budget: usize) -> String {
     let Some(Value::Object(fields)) = brief else {
         return String::new();
     };
@@ -97,7 +102,7 @@ pub fn brief_block(brief: Option<&Value>) -> String {
     format!(
         "\n\n# Project brief\n\nThese decisions were made with the person who commissioned the \
          project and apply to every task in it. Follow them; do not revisit them.\n\n{}",
-        cut(body.trim_end(), BRIEF_CHARS)
+        cut(body.trim_end(), budget)
     )
 }
 
@@ -247,7 +252,7 @@ mod tests {
             "notes": "",
             "deployment": {"target": "vercel", "trigger": "merge_to_main"}
         });
-        let block = brief_block(Some(&brief));
+        let block = brief_block(Some(&brief), BRIEF_CHARS);
         assert!(block.starts_with("\n\n# Project brief"), "{block}");
         assert!(block.contains("- platforms: web, ios"), "{block}");
         // Keys render in sorted order: the value is a map, not a list.
@@ -256,9 +261,19 @@ mod tests {
             "{block}"
         );
         assert!(!block.contains("- notes"), "{block}");
-        assert_eq!(brief_block(None), "");
+        assert_eq!(brief_block(None, BRIEF_CHARS), "");
         let long = json!({"notes": "x".repeat(BRIEF_CHARS + 50)});
-        assert!(brief_block(Some(&long)).contains("[cut at"));
+        assert!(brief_block(Some(&long), BRIEF_CHARS).contains("[cut at"));
+    }
+
+    /// The budget is the caller's, so a project whose plan runs long reaches
+    /// its runs whole once the configuration says it may.
+    #[test]
+    fn a_brief_longer_than_the_default_budget_survives_a_larger_one() {
+        let long = json!({"notes": "x".repeat(BRIEF_CHARS + 50)});
+
+        assert!(brief_block(Some(&long), BRIEF_CHARS).contains("[cut at"));
+        assert!(!brief_block(Some(&long), BRIEF_CHARS * 2).contains("[cut at"));
     }
 
     #[test]

@@ -1818,7 +1818,12 @@ async fn guidance(
         _ => String::new(),
     };
 
-    let automation = crate::workers::auto_project::guidance::blocks(state.db(), task).await;
+    let automation = crate::workers::auto_project::guidance::blocks(
+        state.db(),
+        task,
+        state.config().auto.brief_chars,
+    )
+    .await;
 
     Guidance {
         retrieved: &retrieved,

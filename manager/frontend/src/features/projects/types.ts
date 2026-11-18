@@ -1,3 +1,4 @@
+import type { ReasoningEffort } from '../chats/provider';
 import type { GitHubInstallationStatus } from '../github/installationStatus';
 
 export type ProjectStatus = 'active' | 'on_hold' | 'cancelled';
@@ -26,10 +27,20 @@ export interface Project {
   updated_at: string;
 }
 
-/** The brief an auto project's interview opens with. */
+/** The brief an auto project's interview opens with, and what runs it. */
 export interface AutoProjectRequest {
   brief: string;
   model_name?: string;
+  /** The provider the interview runs on; omitted follows the workspace. */
+  provider?: string;
+  provider_model?: string;
+  reasoning_effort?: ReasoningEffort;
+  /**
+   * The model every task run of the project uses. Separate from the
+   * interview's: planning and implementing are not the same job. Omitted
+   * leaves those runs on whatever the workspace would choose.
+   */
+  task_model?: string;
 }
 
 export interface AutoProjectResponse {

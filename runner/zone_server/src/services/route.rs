@@ -238,6 +238,16 @@ impl Route {
             .await
     }
 
+    /// The route a chat about to be created in `workspace` with `choice` will take: what
+    /// [`Self::for_chat`] gives it once the choice is saved, and [`Self::for_workspace`] with none.
+    pub async fn for_choice(state: &AppState, workspace: Uuid, choice: Option<Choice>) -> Self {
+        let route = match choice {
+            Some(choice) => Self::build_choice(state, workspace, choice, None).await,
+            None => Self::build_workspace(state, workspace, None).await,
+        };
+        route.spent(state).await
+    }
+
     /// [`Self::for_workspace`] for a request that sends no completions, such as checking a
     /// model or describing a chat: its spend is neither attributed nor held to a budget, so a
     /// used-up budget refuses it nothing.
@@ -279,6 +289,15 @@ impl Route {
                 return Self::unusable(Reason::ChoiceUnreadable);
             }
         };
+        Self::build_choice(state, workspace, choice, user).await
+    }
+
+    async fn build_choice(
+        state: &AppState,
+        workspace: Uuid,
+        choice: Choice,
+        user: Option<Uuid>,
+    ) -> Self {
         match saved(state, workspace).await {
             Ok(Some((organization, settings))) => {
                 Self::choosing(state.config(), workspace, organization, &settings, choice)

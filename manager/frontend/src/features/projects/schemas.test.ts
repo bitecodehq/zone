@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   AutoProjectRequestSchema,
   AutoProjectResponseSchema,
+  BRIEF_MAX_CHARS,
   ProjectAutomationSchema,
   ProjectSchema,
   UpdateProjectRequestSchema,
@@ -39,11 +40,42 @@ describe('project automation schemas', () => {
 
   it('requires a brief to start an auto project', () => {
     expect(AutoProjectRequestSchema.safeParse({ brief: '' }).success).toBe(false);
-    expect(AutoProjectRequestSchema.safeParse({ brief: 'x'.repeat(8001) }).success).toBe(false);
+    expect(
+      AutoProjectRequestSchema.safeParse({ brief: 'x'.repeat(BRIEF_MAX_CHARS + 1) }).success
+    ).toBe(false);
     expect(
       AutoProjectRequestSchema.safeParse({ brief: 'A recipe app', model_name: 'qwen' }).success
     ).toBe(true);
     expect(AutoProjectResponseSchema.parse({ chat_id: 'c' }).chat_id).toBe('c');
+  });
+
+  /// A plan long enough to be worth pasting is the point of the field.
+  it('takes a brief far longer than a chat message', () => {
+    expect(AutoProjectRequestSchema.safeParse({ brief: 'x'.repeat(BRIEF_MAX_CHARS) }).success).toBe(
+      true
+    );
+    expect(BRIEF_MAX_CHARS).toBeGreaterThan(8000);
+  });
+
+  it('carries the interview and task models the person chose', () => {
+    const parsed = AutoProjectRequestSchema.parse({
+      brief: 'A recipe app',
+      provider: 'anthropic',
+      provider_model: 'claude-opus-5',
+      reasoning_effort: 'high',
+      task_model: 'claude-sonnet-5',
+    });
+
+    expect(parsed.provider).toBe('anthropic');
+    expect(parsed.provider_model).toBe('claude-opus-5');
+    expect(parsed.reasoning_effort).toBe('high');
+    expect(parsed.task_model).toBe('claude-sonnet-5');
+    // Every one of them is optional: the workspace decides when none is sent.
+    expect(AutoProjectRequestSchema.parse({ brief: 'A recipe app' }).task_model).toBeUndefined();
+    expect(
+      AutoProjectRequestSchema.safeParse({ brief: 'A recipe app', reasoning_effort: 'frantic' })
+        .success
+    ).toBe(false);
   });
 
   it('accepts the auto flag on an update', () => {

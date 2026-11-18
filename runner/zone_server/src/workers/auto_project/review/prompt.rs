@@ -72,6 +72,7 @@ pub fn system(round: i32, same_model: bool, tools: bool) -> String {
 pub fn user(
     task: &Assignment<'_>,
     brief: Option<&Value>,
+    brief_chars: usize,
     pull: &PullRequestDetail,
     diff: &str,
     open: &[Finding],
@@ -85,7 +86,7 @@ pub fn user(
     if let Some(criteria) = task.criteria.filter(|text| !text.trim().is_empty()) {
         let _ = write!(prompt, "\n\n## Acceptance criteria\n\n{}", criteria.trim());
     }
-    let brief = guidance::brief_block(brief);
+    let brief = guidance::brief_block(brief, brief_chars);
     if !brief.is_empty() {
         prompt.push_str(&brief);
     }

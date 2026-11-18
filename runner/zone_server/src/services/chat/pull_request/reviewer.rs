@@ -359,6 +359,7 @@ async fn judge(
             ReviewRequest {
                 task: assignment,
                 brief: None,
+                brief_chars: config.brief_chars,
                 pull: &material.pull,
                 diff: material.diff.clone(),
                 files: material.files.clone(),
