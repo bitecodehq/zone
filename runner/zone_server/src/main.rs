@@ -292,9 +292,9 @@ async fn main() {
         .parse()
         .expect("Invalid address");
 
-    tracing::info!("Listening on {}", addr);
-
     let listener = TcpListener::bind(addr).await.expect("Failed to bind");
+
+    tracing::info!("Listening on {}", addr);
 
     let result = serve(listener, app, &draining, &bus, config.shutdown).await;
     tokio::join!(

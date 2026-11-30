@@ -144,6 +144,7 @@ mod releases;
 mod reminder_sweep;
 mod reminder_time_zone;
 mod reminder_turn;
+mod replica_startup;
 mod role_demotion;
 mod role_demotion_race;
 mod role_grants;
