@@ -203,24 +203,37 @@ describe('SettingsPage', () => {
       expect(linkLabels('Workspace')).toEqual([
         'General',
         'AI',
+        'Agent policy',
         'Folders',
         'Members',
         'MCP servers',
       ]);
-      expect(linkLabels('Organization')).toEqual(['Members', 'GitHub', 'MCP servers']);
+      expect(linkLabels('Organization')).toEqual([
+        'Agent policy',
+        'Members',
+        'GitHub',
+        'MCP servers',
+      ]);
       expect(linkLabels('This server')).toEqual(['Features', 'Connect a device']);
       expect(linkLabels('You')).toEqual(['Sessions']);
     });
 
-    it('adds License under This server for a server admin', () => {
+    it('adds License, Single sign-on, Runners and Audit export under This server for a server admin', () => {
       user = { is_admin: true };
 
       renderAt('/settings/workspace/general');
 
-      expect(linkLabels('This server')).toEqual(['Features', 'Connect a device', 'License']);
+      expect(linkLabels('This server')).toEqual([
+        'Features',
+        'Connect a device',
+        'License',
+        'Single sign-on',
+        'Runners',
+        'Audit export',
+      ]);
     });
 
-    it('shows an organization admin with no workspace every organization section and no workspace group', () => {
+    it('shows an organization admin with no workspace every organization section but SCIM provisioning and no workspace group', () => {
       signInAs('admin', null);
 
       renderAt('/settings/organization/ai');
@@ -228,9 +241,13 @@ describe('SettingsPage', () => {
       expect(screen.queryByRole('group', { name: 'Workspace' })).not.toBeInTheDocument();
       expect(linkLabels('Organization')).toEqual([
         'AI defaults',
+        'Agent policy',
         'Members',
+        'Roles',
         'Devices',
         'Audit log',
+        'Audit export',
+        'Spend',
         'GitHub',
         'MCP servers',
       ]);
@@ -257,7 +274,7 @@ describe('SettingsPage', () => {
       expect(linkLabels('This server')).toEqual(['Features', 'Connect a device']);
     });
 
-    it('shows an organization owner and workspace admin all fourteen sections', () => {
+    it('shows an organization owner and workspace admin all twenty sections', () => {
       signInAs('owner', 'admin');
 
       renderAt('/settings/workspace/general');
@@ -265,15 +282,21 @@ describe('SettingsPage', () => {
       expect(linkLabels('Workspace')).toEqual([
         'General',
         'AI',
+        'Agent policy',
         'Folders',
         'Members',
         'MCP servers',
       ]);
       expect(linkLabels('Organization')).toEqual([
         'AI defaults',
+        'Agent policy',
         'Members',
+        'Roles',
+        'SCIM provisioning',
         'Devices',
         'Audit log',
+        'Audit export',
+        'Spend',
         'GitHub',
         'MCP servers',
       ]);
@@ -289,6 +312,7 @@ describe('SettingsPage', () => {
       expect(linkLabels('Workspace')).toEqual([
         'General',
         'AI',
+        'Agent policy',
         'Folders',
         'Sources',
         'Members',
@@ -308,6 +332,7 @@ describe('SettingsPage', () => {
       expect(linkLabels('Workspace')).toEqual([
         'General',
         'AI',
+        'Agent policy',
         'Folders',
         'Members',
         'MCP servers',
@@ -377,6 +402,42 @@ describe('SettingsPage', () => {
 
       expect(location()).toBe('/settings/workspace/general');
       expect(screen.queryByRole('link', { name: 'License' })).not.toBeInTheDocument();
+    });
+
+    it('opens Single sign-on for a server admin', () => {
+      user = { is_admin: true };
+
+      renderAt('/settings/server/sso');
+
+      const region = screen.getByRole('region', { name: 'Single sign-on' });
+      expect(within(region).getByTestId('settings-content').textContent).toBe('server/sso');
+    });
+
+    it('sends someone who does not administer the server from Single sign-on to the first visible section', () => {
+      user = { is_admin: false };
+
+      renderAt('/settings/server/sso');
+
+      expect(location()).toBe('/settings/workspace/general');
+      expect(screen.queryByRole('link', { name: 'Single sign-on' })).not.toBeInTheDocument();
+    });
+
+    it('opens Runners for a server admin', () => {
+      user = { is_admin: true };
+
+      renderAt('/settings/server/runners');
+
+      const region = screen.getByRole('region', { name: 'Runners' });
+      expect(within(region).getByTestId('settings-content').textContent).toBe('server/runners');
+    });
+
+    it('sends someone who does not administer the server from Runners to the first visible section', () => {
+      user = { is_admin: false };
+
+      renderAt('/settings/server/runners');
+
+      expect(location()).toBe('/settings/workspace/general');
+      expect(screen.queryByRole('link', { name: 'Runners' })).not.toBeInTheDocument();
     });
 
     it('passes whether the user can read sources to the content', () => {
@@ -634,6 +695,7 @@ describe('SettingsPage', () => {
       expect(linkLabels('Workspace')).toEqual([
         'General',
         'AI',
+        'Agent policy',
         'Folders',
         'Members',
         'MCP servers',

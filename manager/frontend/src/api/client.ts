@@ -88,6 +88,8 @@ import {
   ResendVerificationResponseSchema,
   ResetPasswordResponseSchema,
   SessionsResponseSchema,
+  UpdateOrgMemberRequestSchema,
+  UpdateWorkspaceMemberRequestSchema,
   VerifyEmailResponseSchema,
   WorkspaceAiSettingsResponseSchema,
   WorkspaceMemberSchema,
@@ -97,6 +99,7 @@ import {
   WorkspaceThemeResponseSchema,
 } from '../validation/schemas';
 import { ApiError } from './ApiError';
+import { AuthRequestError } from './auth';
 import { chatsApi } from './chats';
 import { deviceHeaders } from './device';
 import { knowledgeApi } from './knowledge';
@@ -381,7 +384,10 @@ class Client {
       body: JSON.stringify(request),
     });
     if (!response.ok) {
-      throw new Error(`Failed to create organization: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to create organization: ${response.status}`
+      );
     }
     const data = parse(OrganizationResponseSchema, await response.json());
     return data.organization;
@@ -394,7 +400,10 @@ class Client {
       body: JSON.stringify(request),
     });
     if (!response.ok) {
-      throw new Error(`Failed to update organization: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to update organization: ${response.status}`
+      );
     }
     const data = parse(OrganizationResponseSchema, await response.json());
     return data.organization;
@@ -727,19 +736,24 @@ class Client {
       body: JSON.stringify({ token, new_password: newPassword }),
     });
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(errorData.message || `Failed to reset password: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to reset password: ${response.status}`
+      );
     }
     return parse(ResetPasswordResponseSchema, await response.json());
   }
 
-  private async parseErrorResponse(response: Response): Promise<{ message?: string }> {
-    try {
-      const data = await response.json();
-      return { message: data.message || data.error || data.detail };
-    } catch {
-      return {};
-    }
+  private refusal({ message, code }: { message?: string; code?: string }, fallback: string): Error {
+    const text = message || fallback;
+    return code ? new AuthRequestError(text, code) : new Error(text);
+  }
+
+  private async parseErrorResponse(
+    response: Response
+  ): Promise<{ message?: string; code?: string }> {
+    const { reason, code } = ApiError.refusal(await ApiError.body(response));
+    return { message: reason, code };
   }
 
   // Session Management API
@@ -866,8 +880,10 @@ class Client {
       }
     );
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(errorData.message || `Failed to add organization member: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to add organization member: ${response.status}`
+      );
     }
     return parse(OrganizationMemberSchema, await response.json());
   }
@@ -882,14 +898,11 @@ class Client {
       {
         method: 'PATCH',
         headers: this.getHeaders(),
-        body: JSON.stringify(request),
+        body: JSON.stringify(parse(UpdateOrgMemberRequestSchema, request)),
       }
     );
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(
-        errorData.message || `Failed to update organization member role: ${response.status}`
-      );
+      throw await ApiError.refused(response, 'Failed to update organization member role');
     }
     return parse(OrganizationMemberSchema, await response.json());
   }
@@ -955,14 +968,11 @@ class Client {
       {
         method: 'PATCH',
         headers: this.getHeaders(),
-        body: JSON.stringify(request),
+        body: JSON.stringify(parse(UpdateWorkspaceMemberRequestSchema, request)),
       }
     );
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(
-        errorData.message || `Failed to update workspace member role: ${response.status}`
-      );
+      throw await ApiError.refused(response, 'Failed to update workspace member role');
     }
     return parse(WorkspaceMemberSchema, await response.json());
   }
@@ -993,8 +1003,10 @@ class Client {
       }
     );
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(errorData.message || `Failed to create invitation: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to create invitation: ${response.status}`
+      );
     }
     return parse(InvitationSchema, await response.json());
   }
@@ -1049,8 +1061,10 @@ class Client {
       }
     );
     if (!response.ok) {
-      const errorData = await this.parseErrorResponse(response);
-      throw new Error(errorData.message || `Failed to accept invitation: ${response.status}`);
+      throw this.refusal(
+        await this.parseErrorResponse(response),
+        `Failed to accept invitation: ${response.status}`
+      );
     }
   }
 

@@ -1678,13 +1678,53 @@ describe('AgentSignIn', () => {
     });
   });
 
+  describe('under an agent policy that denies the agent', () => {
+    const CODEX_DENIED = "Your organization's policy doesn't allow Codex in this workspace.";
+
+    it('disables signing in and says why', () => {
+      renderPanel('codex', { ...codexSignedOut, denial: 'policy_agent_denied' });
+
+      const button = screen.getByRole('button', { name: 'Sign in with ChatGPT' });
+      expect(button).toBeDisabled();
+      const denial = screen.getByTestId('agent-sign-in-denial');
+      expect(denial).toHaveTextContent(CODEX_DENIED);
+      expect(button).not.toHaveAttribute('aria-describedby');
+      expect(denial.closest('[role="status"]')).not.toBeNull();
+      fireEvent.click(button);
+      expect(agentsApi.start).not.toHaveBeenCalled();
+    });
+
+    it('shows a reason the server worded as it is', () => {
+      const worded = "Your organization's policy doesn't allow Claude Code in this workspace.";
+      renderPanel('claude', { ...claudeSignedOut, denial: worded });
+
+      expect(screen.getByRole('button', { name: 'Sign in with Claude' })).toBeDisabled();
+      expect(screen.getByTestId('agent-sign-in-denial')).toHaveTextContent(worded);
+    });
+
+    it('tells a member why too', () => {
+      renderPanel('codex', { ...codexSignedOut, denial: 'policy_agent_denied' }, 'view');
+
+      expect(screen.getByTestId('agent-sign-in-denial')).toHaveTextContent(CODEX_DENIED);
+    });
+
+    it('leaves signing in alone when nothing is denied', () => {
+      renderPanel('codex', codexSignedOut);
+
+      expect(screen.getByRole('button', { name: 'Sign in with ChatGPT' })).toBeEnabled();
+      expect(screen.queryByTestId('agent-sign-in-denial')).toBeNull();
+    });
+  });
+
   describe('members', () => {
     it('see a neutral status and whom to ask, with no buttons and no code', () => {
       renderPanel('codex', codexPending, 'view');
 
       expect(screen.getByText('Not signed in')).toBeInTheDocument();
       expect(screen.queryByText('Signing in')).toBeNull();
-      expect(screen.getByText('Ask an organization admin to sign in.')).toBeInTheDocument();
+      expect(
+        screen.getByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeInTheDocument();
       expect(screen.queryAllByRole('button')).toHaveLength(0);
       expect(screen.queryAllByRole('link')).toHaveLength(0);
       expect(screen.queryByText('ABCD-EFGHI')).toBeNull();
@@ -1694,7 +1734,9 @@ describe('AgentSignIn', () => {
       renderPanel('claude', claudeSignedOut, 'view');
 
       expect(screen.getByText('Not signed in')).toBeInTheDocument();
-      expect(screen.getByText('Ask an organization admin to sign in.')).toBeInTheDocument();
+      expect(
+        screen.getByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeInTheDocument();
       expect(screen.queryAllByRole('button')).toHaveLength(0);
     });
 
@@ -1718,7 +1760,9 @@ describe('AgentSignIn', () => {
 
       expect(screen.getByText('Not signed in')).toBeInTheDocument();
       expect(screen.queryAllByRole('button')).toHaveLength(0);
-      expect(screen.queryByText('Ask an organization admin to sign in.')).toBeNull();
+      expect(
+        screen.queryByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeNull();
     });
 
     it('shows no device code, even to someone who may turn out to be an admin', () => {
