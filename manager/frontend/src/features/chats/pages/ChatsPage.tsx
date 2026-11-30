@@ -581,10 +581,6 @@ export default function ChatsPage() {
     setSearchParams(next, { replace: true });
   };
 
-  // No dialog: `+` repeats the chat created last, so the providers are read
-  // afresh first rather than the click going on whatever was loaded on mount.
-  // A chat is created on the settings the workspace offers now, and the
-  // reader changes anything they want from the chat's own header.
   const handleNewChat = async () => {
     if (creating) return;
     if (!isAuthenticated) {

@@ -91,7 +91,7 @@ function resolve(
 }
 
 /**
- * The settings of the chat the workspace used last, with anything the
+ * The settings of the chat the workspace created last, with anything the
  * workspace no longer offers put back to Default, Automatic or Auto.
  */
 export function newChatSettings(
