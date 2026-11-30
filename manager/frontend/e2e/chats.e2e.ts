@@ -1,8 +1,29 @@
 import type { Page } from '@playwright/test';
-import type { ActionReceipt, Message, MessageRole } from '../src/features/chats/types';
+import type {
+  ActionReceipt,
+  ChatProviderOffer,
+  CreateChatRequest,
+  Message,
+  MessageRole,
+} from '../src/features/chats/types';
 import { expect, test } from './fixtures';
 import { mockCommonEndpoints, setupAuth } from './helpers/auth';
-import { blockServiceWorker, CHAT_PROVIDERS, routeApi } from './test-utils';
+import {
+  blockServiceWorker,
+  CHAT_PROVIDERS,
+  routeApi,
+  WORKSPACE_CHAT_PROVIDERS,
+} from './test-utils';
+
+const selfHosted: ChatProviderOffer = {
+  provider: 'self_hosted',
+  label: 'Self-Hosted',
+  usable: true,
+  reason: null,
+  models: [],
+  efforts: ['off', 'low', 'medium', 'high'],
+  requires_model: false,
+};
 
 // Mock data generators
 const generateMockChat = (
@@ -92,7 +113,6 @@ test.describe('Chats Page', () => {
     await blockServiceWorker(context);
     await mockCommonEndpoints(page);
 
-    // Mock models API for the new chat dialog
     await page.unroute('**/api/models*');
     await routeApi(page, '**/api/models*', (route) => {
       route.fulfill({
@@ -299,97 +319,101 @@ test.describe('Chats Page', () => {
   });
 
   test.describe('Create Chat', () => {
-    test('opens new chat modal from sidebar button', async ({ page }) => {
+    const created = generateMockChat('new-chat-id', 'New chat', 'auto');
+
+    const mockCreate = async (page: Page, status = 201): Promise<CreateChatRequest[]> => {
+      const requests: CreateChatRequest[] = [];
+      await mockOpenChatSocket(page, created.id);
+      await page.unroute(/\/api\/chats/);
+      await routeApi(page, /\/api\/chats($|\?|\/)/i, (route) => {
+        if (CHAT_PROVIDERS.test(route.request().url())) return route.fallback();
+        const request = route.request();
+        const [, id, action] =
+          new URL(request.url()).pathname.match(/^\/api\/chats(?:\/([^/]+))?(?:\/(.+))?$/) ?? [];
+        const chat = { ...created, messages: [] };
+        if (!id && request.method() === 'POST') {
+          requests.push(request.postDataJSON() as CreateChatRequest);
+          return status === 201
+            ? route.fulfill({ status, json: { chat } })
+            : route.fulfill({ status, json: { error: 'The workspace refused the chat' } });
+        }
+        if (!id) return route.fulfill({ json: { chats: [] } });
+        if (action === 'sources') return route.fulfill({ json: { sources: [] } });
+        if (action === 'messages') return route.fulfill({ json: { messages: [] } });
+        if (action) return route.fulfill({ status: 404, json: { error: 'Not mocked' } });
+        return route.fulfill({ json: { chat } });
+      });
+      return requests;
+    };
+
+    const expectOpened = async (page: Page) => {
+      await expect(page).toHaveURL(/[?&]id=new-chat-id/);
+      await expect(page.getByRole('heading', { name: 'New chat' })).toBeVisible();
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+    };
+
+    test('the sidebar + starts a chat on Automatic without a dialog', async ({ page }) => {
+      const requests = await mockCreate(page);
+
       await openNewChatFromSidebar(page);
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toBeVisible();
+
+      await expect.poll(() => requests.length).toBe(1);
+      expect(requests[0]).toMatchObject({
+        title: 'New chat',
+        model_name: 'auto',
+        agent_enabled: false,
+        auto_approve: false,
+      });
+      await expectOpened(page);
     });
 
-    test('opens new chat modal from placeholder button', async ({ page }) => {
+    test('the placeholder button starts a chat too', async ({ page }) => {
+      const requests = await mockCreate(page);
+
       await page
         .locator('.chat-placeholder')
         .getByRole('button', { name: 'New chat', exact: true })
         .click();
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toBeVisible();
+
+      await expect.poll(() => requests.length).toBe(1);
+      await expectOpened(page);
     });
 
-    test('shows available models in dropdown', async ({ page }) => {
-      await openNewChatFromSidebar(page);
-
-      const selectTrigger = page.getByLabel('Select Model');
-      await selectTrigger.click();
-
-      const options = page.getByRole('option');
-      await expect(options).toHaveCount(4);
-      await expect(page.getByRole('option', { name: 'Automatic' })).toBeVisible();
-      await expect(page.getByRole('option', { name: 'llama3.2' })).toBeVisible();
-      await expect(page.getByRole('option', { name: 'codellama' })).toBeVisible();
-      await expect(page.getByRole('option', { name: 'mistral' })).toBeVisible();
-    });
-
-    test('creates new chat successfully', async ({ page }) => {
-      const newChat = generateMockChat('new-chat-id', 'New Chat', 'llama3.2');
-
-      // Unroute existing chats routes and set up new ones
-      await page.unroute(/\/api\/chats/);
-      await routeApi(page, /\/api\/chats($|\?|\/)/i, (route) => {
-        if (CHAT_PROVIDERS.test(route.request().url())) return route.fallback();
-        const url = route.request().url();
-        const method = route.request().method();
-
-        if (method === 'POST' && !url.includes('/new-chat-id')) {
-          route.fulfill({
-            status: 201,
-            contentType: 'application/json',
-            body: JSON.stringify({ chat: { ...newChat, messages: [] } }),
-          });
-        } else if (url.includes('/new-chat-id') && method === 'GET') {
-          route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              chat: { ...newChat, messages: [] },
-            }),
-          });
-        } else if (method === 'GET') {
-          route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({ chats: [] }),
-          });
-        }
-      });
-
-      await openNewChatFromSidebar(page);
-      await page.getByLabel('Select Model').click();
-      await page.getByRole('option', { name: 'llama3.2' }).click();
-      await page
-        .getByRole('dialog', { name: 'New Chat' })
-        .getByRole('button', {
-          name: 'Create Chat',
+    test('a new chat repeats the model of the chat created last', async ({ page }) => {
+      await routeApi(page, WORKSPACE_CHAT_PROVIDERS, (route) =>
+        route.fulfill({
+          json: {
+            default: selfHosted,
+            providers: [selfHosted],
+            recent: {
+              model_name: 'codellama',
+              provider: null,
+              provider_model: null,
+              reasoning_effort: 'auto',
+              agent_enabled: false,
+              offline: false,
+              context_tokens: null,
+            },
+          },
         })
-        .click();
+      );
+      const requests = await mockCreate(page);
 
-      // Modal should close
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toHaveCount(0);
+      await openNewChatFromSidebar(page);
+
+      await expect.poll(() => requests.length).toBe(1);
+      expect(requests[0]).toMatchObject({ title: 'Chat with codellama', model_name: 'codellama' });
     });
 
-    test('falls back to Automatic when no model is picked', async ({ page }) => {
-      await openNewChatFromSidebar(page);
-      await expect(page.getByLabel('Select Model')).toContainText('Automatic');
-      await expect(
-        page.getByRole('dialog', { name: 'New Chat' }).getByRole('button', {
-          name: 'Create Chat',
-        })
-      ).toBeEnabled();
-    });
+    test('says why a chat could not be started and stays where it was', async ({ page }) => {
+      const requests = await mockCreate(page, 500);
 
-    test('closes modal on cancel', async ({ page }) => {
       await openNewChatFromSidebar(page);
-      await page
-        .getByRole('dialog', { name: 'New Chat' })
-        .getByRole('button', { name: 'Cancel' })
-        .click();
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toHaveCount(0);
+
+      await expect.poll(() => requests.length).toBe(1);
+      await expect(page.locator('.chats-error')).toContainText('The workspace refused the chat');
+      await expect(page).not.toHaveURL(/[?&]id=/);
+      await expect(page.getByRole('heading', { name: 'No chats yet' })).toBeVisible();
     });
   });
 
@@ -633,6 +657,15 @@ test.describe('Chats Page', () => {
 
       await expect(page.getByRole('dialog', { name: 'Delete Chat' })).toHaveCount(0);
     });
+
+    test('closes the delete dialog with the escape key', async ({ page }) => {
+      await openChatActions(page);
+      await page.getByRole('menuitem', { name: 'Delete' }).click();
+      await expect(page.getByRole('dialog', { name: 'Delete Chat' })).toBeVisible();
+
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog', { name: 'Delete Chat' })).toHaveCount(0);
+    });
   });
 
   test.describe('Error Handling', () => {
@@ -675,14 +708,6 @@ test.describe('Chats Page', () => {
 
       // Chat item should be focusable
       await expect(page.locator('.chat-item')).toHaveAttribute('tabindex', '0');
-    });
-
-    test('modals can be closed with escape key', async ({ page }) => {
-      await openNewChatFromSidebar(page);
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toBeVisible();
-
-      await page.keyboard.press('Escape');
-      await expect(page.getByRole('dialog', { name: 'New Chat' })).toHaveCount(0);
     });
   });
 
@@ -829,16 +854,6 @@ test.describe('Chats Page', () => {
       await expect(page.locator('.message-form textarea')).toBeVisible();
       await page.screenshot({
         path: testInfo.outputPath('agent-header.png'),
-        fullPage: true,
-        animations: 'disabled',
-      });
-      await openNewChatFromSidebar(page);
-      await page.getByRole('checkbox', { name: 'Agent mode', exact: true }).check();
-      await expect(page.getByRole('checkbox', { name: 'Sandboxed' })).toHaveCount(0);
-      await expect(page.getByText('run tools when asked', { exact: false })).toBeVisible();
-      await expect(page.getByRole('button', { name: 'Create Chat', exact: true })).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath('agent-form.png'),
         fullPage: true,
         animations: 'disabled',
       });

@@ -49,8 +49,6 @@ test.describe('Dialog footers', () => {
     );
 
     await page.goto('/chats', { waitUntil: 'domcontentloaded' });
-    await page.locator('.btn-icon[aria-label="New chat"]').click();
-    await expectFooterGap(page, 'New Chat');
     const chat = page.locator('.chat-item').first();
     await chat.hover();
     await chat.getByRole('button', { name: /^Actions for / }).click();
