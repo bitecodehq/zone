@@ -5,10 +5,10 @@ export const desktopDownloads: ReadonlyArray<DownloadGroup> = [
   {
     id: 'macos',
     platform: 'macOS',
-    note: 'Unzip it and move Zone.app to Applications. The zone CLI comes inside the app.',
+    note: 'Open the disk image and drag Zone to the Applications shortcut. The zone CLI comes inside the app.',
     downloads: [
-      { label: 'Apple silicon', format: '.zip', asset: 'Zone-darwin-arm64.zip' },
-      { label: 'Intel', format: '.zip', asset: 'Zone-darwin-x86_64.zip' },
+      { label: 'Apple silicon', format: '.dmg', asset: 'Zone-darwin-arm64.dmg' },
+      { label: 'Intel', format: '.dmg', asset: 'Zone-darwin-x86_64.dmg' },
     ],
   },
   {
