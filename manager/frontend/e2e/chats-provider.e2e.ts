@@ -476,7 +476,12 @@ for (const width of [1280, 1024, 900, 390]) {
       await page.goto('/chats');
       if (width < 768) await expect(page.locator('.chat-item')).toHaveCount(3);
       await page.getByRole('button', { name: 'New chat' }).first().click();
-      await expect.poll(() => captured.created.length).toBe(1);
+      await expect
+        .poll(async () => ({
+          created: captured.created.length,
+          errors: await page.locator('.chats-error').allTextContents(),
+        }))
+        .toEqual({ created: 1, errors: [] });
       expect(captured.created[0]).toMatchObject({
         title: 'Chat with gpt-6-sol',
         model_name: 'auto',
@@ -499,7 +504,12 @@ for (const width of [1280, 1024, 900, 390]) {
       await page.goto('/chats');
       if (width < 768) await expect(page.locator('.chat-item')).toHaveCount(4);
       await page.getByRole('button', { name: 'New chat' }).first().click();
-      await expect.poll(() => captured.created.length).toBe(2);
+      await expect
+        .poll(async () => ({
+          created: captured.created.length,
+          errors: await page.locator('.chats-error').allTextContents(),
+        }))
+        .toEqual({ created: 2, errors: [] });
       expect(captured.created[1]).toMatchObject({ title: 'New chat', model_name: 'auto' });
       expect(captured.created[1]).not.toHaveProperty('provider');
       await expect(page.getByRole('heading', { name: 'New chat' })).toBeVisible();

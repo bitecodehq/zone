@@ -93,7 +93,8 @@ const recentCodex: RecentChat = {
 const firstWorkspace = { id: 'ws-1', name: 'Test Workspace', organization_id: 'org-1' };
 const secondWorkspace = { id: 'ws-2', name: 'Second Workspace', organization_id: 'org-1' };
 
-let currentWorkspace = firstWorkspace;
+let currentWorkspace: typeof firstWorkspace | null = firstWorkspace;
+let workspacesLoading = false;
 let modelsError: string | null = null;
 let listed: (typeof toolModel)[] | null = null;
 let installed = [toolModel];
@@ -162,7 +163,7 @@ mock.module('../../../shared/context/WorkspaceContext', () => ({
     currentOrganization: { id: 'org-1', name: 'Test Org' },
     currentWorkspace,
     workspaces: [firstWorkspace, secondWorkspace],
-    loading: false,
+    loading: workspacesLoading,
     error: null,
     setCurrentOrganization: mock(),
     setCurrentWorkspace: mock(),
@@ -221,6 +222,7 @@ const providerReads = (): number => {
 describe('ChatsPage new chat', () => {
   beforeEach(() => {
     currentWorkspace = firstWorkspace;
+    workspacesLoading = false;
     modelsError = null;
     listed = null;
     installed = [toolModel];
@@ -263,6 +265,21 @@ describe('ChatsPage new chat', () => {
       auto_approve: false,
       offline: true,
     });
+  });
+
+  it('waits for the workspace to load before + can start a chat', async () => {
+    currentWorkspace = null;
+    workspacesLoading = true;
+    workspaceProviders = { default: selfHosted, providers: offers, recent: recentCodex };
+    const { rerender } = render(page());
+    const buttons = await screen.findAllByRole('button', { name: 'New chat' });
+    for (const button of buttons) expect(button).toBeDisabled();
+
+    currentWorkspace = firstWorkspace;
+    workspacesLoading = false;
+    rerender(page());
+
+    expect(await created()).toMatchObject({ workspace_id: firstWorkspace.id, provider: 'codex' });
   });
 
   it('reads the installed models again rather than starting on a list still loading', async () => {

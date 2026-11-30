@@ -511,13 +511,23 @@ test.describe('Chats under an agent policy', () => {
 
     await page.goto('/chats');
     await newChat.click();
-    await expect.poll(() => created.length).toBe(1);
+    await expect
+      .poll(async () => ({
+        created: created.length,
+        errors: await page.locator('.chats-error').allTextContents(),
+      }))
+      .toEqual({ created: 1, errors: [] });
     expect(created[0]).toMatchObject({ model_name: ALLOWED_MODEL });
 
     recent.model_name = DENIED_MODEL;
     await page.goto('/chats');
     await newChat.click();
-    await expect.poll(() => created.length).toBe(2);
+    await expect
+      .poll(async () => ({
+        created: created.length,
+        errors: await page.locator('.chats-error').allTextContents(),
+      }))
+      .toEqual({ created: 2, errors: [] });
     expect(created[1]).toMatchObject({ title: 'New chat', model_name: 'auto' });
   });
 
