@@ -239,16 +239,33 @@ jobs:
         run: |
           test "$(lipo -archs "dist/zone-${{ matrix.target }}")" = "${{ matrix.app_arch }}"
           codesign --verify --strict "dist/zone-${{ matrix.target }}"
+      - name: Check the macOS disk image
+        if: matrix.kind == 'macos'
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          ARCHITECTURE: ${{ matrix.app_arch }}
+        run: |
+          mount=$(mktemp -d)
+          image="dist/Zone-${VERSION}-darwin-${ARCHITECTURE}.dmg"
+          if ! hdiutil attach "$image" -readonly -noautoopen -mountpoint "$mount" -quiet; then
+            rmdir "$mount"
+            exit 1
+          fi
+          trap 'hdiutil detach "$mount" -quiet && rmdir "$mount"' EXIT
+          app="$mount/Zone.app"
+          test "$(readlink "$mount/Applications")" = /Applications
+          test -f "$app/Contents/Resources/manager/index.html"
+          for executable in zone-desktop zone; do
+            binary="$app/Contents/MacOS/$executable"
+            test -x "$binary"
+            test "$(lipo -archs "$binary")" = "$ARCHITECTURE"
+          done
+          codesign --verify --deep --strict "$app"
       - name: Smoke
         if: matrix.target != 'x86_64-apple-darwin'
         run: |
-          if [[ "${{ matrix.kind }}" == "macos" ]]; then
-            unzip -l "dist/Zone-${{ needs.prepare-release.outputs.version }}-darwin-${{ matrix.app_arch }}.zip" | grep -q 'Zone.app/Contents/MacOS/zone-desktop'
-            unzip -l "dist/Zone-${{ needs.prepare-release.outputs.version }}-darwin-${{ matrix.app_arch }}.zip" | grep -q 'Zone.app/Contents/MacOS/zone'
-            unzip -l "dist/Zone-${{ needs.prepare-release.outputs.version }}-darwin-${{ matrix.app_arch }}.zip" | grep -q 'Contents/Resources/manager/index.html'
-            ./dist/zone-${{ matrix.target }} --help
-          else
-            ./dist/zone-${{ matrix.target }} --help
+          ./dist/zone-${{ matrix.target }} --help
+          if [[ "${{ matrix.kind }}" == "linux" ]]; then
             test -x "./dist/zone-desktop-${{ matrix.target }}"
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -315,7 +332,7 @@ jobs:
         run: |
           cd dist
           for arch in arm64 x86_64; do
-            cp "Zone-${VERSION}-darwin-${arch}.zip" "Zone-darwin-${arch}.zip"
+            cp "Zone-${VERSION}-darwin-${arch}.dmg" "Zone-darwin-${arch}.dmg"
           done
           for arch in amd64 arm64; do
             cp "zone_${VERSION}-1_${arch}.deb" "zone_${arch}.deb"
@@ -323,7 +340,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          find . -type f \( -name 'Zone-*.zip' -o -name 'zone-*.tar.gz' -o -name '*.deb' -o -name 'zone-*' \) \
+          find . -type f \( -name 'Zone-*.dmg' -o -name 'zone-*.tar.gz' -o -name '*.deb' -o -name 'zone-*' \) \
             ! -name 'SHA256SUMS' \
             -exec sha256sum {} + | tee SHA256SUMS
       - name: Decide whether this release becomes latest
@@ -366,15 +383,15 @@ jobs:
           mkdir -p assets
           gh release download "${RELEASE_TAG}" \
             --repo "${REPO}" \
-            --pattern "Zone-${VERSION}-darwin-*.zip" \
+            --pattern "Zone-${VERSION}-darwin-*.dmg" \
             --dir assets
       - name: Checksums
         id: checksums
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
-          echo "sha256_arm=$(sha256sum "assets/Zone-${VERSION}-darwin-arm64.zip" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "sha256_intel=$(sha256sum "assets/Zone-${VERSION}-darwin-x86_64.zip" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "sha256_arm=$(sha256sum "assets/Zone-${VERSION}-darwin-arm64.dmg" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "sha256_intel=$(sha256sum "assets/Zone-${VERSION}-darwin-x86_64.dmg" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Generate cask
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}

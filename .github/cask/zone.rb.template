@@ -7,12 +7,12 @@ cask "zone" do
   on_arm do
     sha256 "{{SHA256_ARM}}"
 
-    url "https://github.com/{{REPO_OWNER}}/zone/releases/download/{{TAG}}/Zone-{{VERSION}}-darwin-arm64.zip"
+    url "https://github.com/{{REPO_OWNER}}/zone/releases/download/{{TAG}}/Zone-{{VERSION}}-darwin-arm64.dmg"
   end
   on_intel do
     sha256 "{{SHA256_INTEL}}"
 
-    url "https://github.com/{{REPO_OWNER}}/zone/releases/download/{{TAG}}/Zone-{{VERSION}}-darwin-x86_64.zip"
+    url "https://github.com/{{REPO_OWNER}}/zone/releases/download/{{TAG}}/Zone-{{VERSION}}-darwin-x86_64.dmg"
   end
 
   name "Zone"

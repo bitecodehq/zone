@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Copy the CLI into a Tauri-built Zone.app, sign it, and zip it.
+# Copy the CLI and manager UI into Zone.app, sign it, and package it in a DMG.
 # Usage: package-tauri.sh <version> <arch> <app> <zone-bin> <manager-ui> <outdir>
 # Optional env: APPLE_SIGNING_IDENTITY signs with Developer ID instead of ad hoc;
-# APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_PATH then notarize and staple.
+# APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_PATH notarize and staple the DMG.
 set -euo pipefail
 
 if [[ $# -ne 6 ]]; then
@@ -36,9 +36,6 @@ if [[ -x $macos/zone-desktop ]]; then
 fi
 cp -R "$manager_ui"/. "$resources/manager/"
 
-archive="$outdir/Zone-${version}-darwin-${arch}.zip"
-mkdir -p "$outdir"
-
 if [[ -n ${APPLE_SIGNING_IDENTITY:-} ]]; then
   for binary in "$macos"/*; do
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$binary"
@@ -49,18 +46,32 @@ elif command -v codesign >/dev/null; then
   codesign --force --deep --sign - "$app" >/dev/null
 fi
 
+name="Zone-${version}-darwin-${arch}.dmg"
+mkdir -p "$outdir"
+staging=$(mktemp -d "$outdir/.dmg.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+payload="$staging/payload"
+image="$staging/$name"
+mkdir "$payload"
+ditto "$app" "$payload/Zone.app"
+ln -s /Applications "$payload/Applications"
+hdiutil create -srcfolder "$payload" -volname Zone -format UDZO "$image"
+
+if [[ -n ${APPLE_SIGNING_IDENTITY:-} ]]; then
+  codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp --identifier com.abnegate.zone.dmg "$image"
+  codesign --verify --strict "$image"
+fi
+
 if [[ -n ${APPLE_SIGNING_IDENTITY:-} && -n ${APPLE_API_KEY_PATH:-} ]]; then
   : "${APPLE_API_KEY:?set APPLE_API_KEY}"
   : "${APPLE_API_ISSUER:?set APPLE_API_ISSUER}"
-  ditto -c -k --keepParent "$app" "$archive"
-  xcrun notarytool submit "$archive" \
+  xcrun notarytool submit "$image" \
     --key "$APPLE_API_KEY_PATH" \
     --key-id "$APPLE_API_KEY" \
     --issuer "$APPLE_API_ISSUER" \
     --wait
-  xcrun stapler staple "$app"
-  rm -f "$archive"
+  xcrun stapler staple "$image"
 fi
 
-ditto -c -k --keepParent "$app" "$archive"
-echo "wrote $archive"
+mv -f "$image" "$outdir/$name"
+echo "wrote $outdir/$name"
