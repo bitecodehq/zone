@@ -1,4 +1,4 @@
-use abnegate_vcs::{BranchName, CommitSha, MergeMethod};
+use abnegate_vcs::{BranchName, CommitSha, IssueComment, MergeMethod};
 
 use super::status::Status;
 
@@ -9,4 +9,7 @@ pub struct Observation {
     pub head: CommitSha,
     pub branch: BranchName,
     pub methods: Vec<MergeMethod>,
+    /// Its conversation, which is where a review bot summarises a head, unless
+    /// this reading did not ask for it or GitHub could not list it.
+    pub comments: Option<Vec<IssueComment>>,
 }

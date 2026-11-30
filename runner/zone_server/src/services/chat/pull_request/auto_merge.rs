@@ -7,7 +7,11 @@ use super::mergeable::Mergeable;
 /// stops turning that on when nothing can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutoMerge {
+    /// Whether GitHub's own auto-merge is set on it.
     pub enabled: bool,
+    /// Whether Zone holds the merge itself, merging it once it is ready to
+    /// merge, its head's review included, in place of GitHub's auto-merge.
+    pub held: bool,
     pub unavailable: Option<String>,
 }
 
@@ -23,8 +27,14 @@ impl AutoMerge {
     pub fn unavailable(reason: &str) -> Self {
         Self {
             enabled: false,
+            held: false,
             unavailable: Some(reason.to_string()),
         }
+    }
+
+    /// Whether it merges on its own, whether GitHub or Zone does the merging.
+    pub fn on(&self) -> bool {
+        self.enabled || self.held
     }
 
     /// Auto-merge as GitHub's `automation` describes it, on a pull request
@@ -46,6 +56,7 @@ impl AutoMerge {
         };
         Self {
             enabled,
+            held: false,
             unavailable: reason.map(str::to_string),
         }
     }
@@ -76,6 +87,7 @@ mod tests {
             AutoMerge::read(&automation(true), Mergeable::Blocked),
             AutoMerge {
                 enabled: false,
+                held: false,
                 unavailable: None,
             }
         );
@@ -89,6 +101,7 @@ mod tests {
             AutoMerge::read(&set, Mergeable::Blocked),
             AutoMerge {
                 enabled: true,
+                held: false,
                 unavailable: None,
             }
         );
@@ -97,6 +110,7 @@ mod tests {
             AutoMerge::read(&locked, Mergeable::Blocked),
             AutoMerge {
                 enabled: true,
+                held: false,
                 unavailable: Some(AutoMerge::LOCKED.to_string()),
             }
         );

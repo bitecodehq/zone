@@ -6,9 +6,9 @@ use abnegate_vcs::PullRequestDetail;
 use serde_json::Value;
 
 use crate::db::auto_projects::{Finding, ReviewRow};
-use crate::db::tasks::TaskRow;
 use crate::workers::auto_project::guidance;
 
+use super::assignment::Assignment;
 use super::verdict::{CLOSE_TAG, OPEN_TAG};
 
 /// Characters of the pull request body the reviewer is shown.
@@ -70,7 +70,7 @@ pub fn system(round: i32, same_model: bool, tools: bool) -> String {
 
 /// The round's material: the task, the pull request, earlier findings and the diff.
 pub fn user(
-    task: &TaskRow,
+    task: &Assignment<'_>,
     brief: Option<&Value>,
     pull: &PullRequestDetail,
     diff: &str,
@@ -82,11 +82,7 @@ pub fn user(
         task.title.trim(),
         task.description.trim()
     );
-    if let Some(criteria) = task
-        .acceptance_criteria
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-    {
+    if let Some(criteria) = task.criteria.filter(|text| !text.trim().is_empty()) {
         let _ = write!(prompt, "\n\n## Acceptance criteria\n\n{}", criteria.trim());
     }
     let brief = guidance::brief_block(brief);

@@ -5,6 +5,7 @@
 //! The reply ends with a verdict, and a reply that does not is asked once more
 //! and then counted as a failed round.
 
+pub mod assignment;
 pub mod bots;
 pub mod model;
 pub mod outage;
@@ -31,10 +32,10 @@ use zone_core::vpn::Offline;
 use zone_core::walk;
 
 use crate::db::auto_projects::{Finding, ReviewRow};
-use crate::db::tasks::TaskRow;
 use crate::services::backend;
 use crate::services::endpoint::Endpoint;
 
+pub use assignment::Assignment;
 pub use verdict::{Outcome, Verdict};
 
 /// Turns a review may take: reads, then the verdict.
@@ -129,7 +130,7 @@ fn unreachable(error: &abnegate_llm::Error) -> bool {
 }
 
 pub struct ReviewRequest<'a> {
-    pub task: &'a TaskRow,
+    pub task: Assignment<'a>,
     pub brief: Option<&'a Value>,
     pub pull: &'a PullRequestDetail,
     pub diff: String,
@@ -175,7 +176,7 @@ pub async fn run(
             definitions.is_some(),
         )),
         Message::user(prompt::user(
-            request.task,
+            &request.task,
             request.brief,
             request.pull,
             &request.diff,
@@ -262,6 +263,7 @@ mod tests {
     use zone_core::vpn::{Hold, OFFLINE};
 
     use crate::config::{Config, ModelBackend};
+    use crate::db::tasks::TaskRow;
 
     const DIFF: &str = "diff --git a/src/cart.ts b/src/cart.ts\n+export const total = 0;";
 
@@ -342,7 +344,7 @@ mod tests {
         reviewer: &str,
     ) -> ReviewRequest<'a> {
         ReviewRequest {
-            task,
+            task: Assignment::from(task),
             brief: None,
             pull,
             diff: DIFF.to_string(),

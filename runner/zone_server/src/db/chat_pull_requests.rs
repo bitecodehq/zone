@@ -15,7 +15,7 @@ pub const PULL_REQUEST_FIX: &str = "pull_request_fix";
 
 macro_rules! columns {
     () => {
-        "id, chat_id, provider, owner, repo, number, url, title, source_id, dismissed_at, created_at, auto_fix, auto_fix_run_id, auto_fix_by, auto_fix_head,
+        "id, chat_id, provider, owner, repo, number, url, title, source_id, dismissed_at, created_at, auto_fix, auto_fix_run_id, auto_fix_by, auto_fix_head, auto_merge,
          EXISTS (
              SELECT 1 FROM task_runs
              WHERE task_runs.id = chat_pull_requests.auto_fix_run_id AND task_runs.completed_at IS NULL
@@ -48,6 +48,10 @@ pub struct PullRequestRow {
     pub auto_fix_by: Option<Uuid>,
     /// The head commit the newest run started from.
     pub auto_fix_head: Option<String>,
+    /// Whether Zone merges it itself once it is ready to merge, its head's
+    /// review included, in place of GitHub's auto-merge, which would merge a
+    /// head before that review finished.
+    pub auto_merge: bool,
     /// Whether that run is still working.
     pub auto_fixing: bool,
     /// Whether the chat that opened it is offline, so nothing reads or
@@ -141,7 +145,8 @@ pub struct Watching {
 }
 
 /// Every undismissed pull request with auto-fix on and somebody to act as,
-/// oldest first, across all workspaces.
+/// or every undismissed one at all when `review` is on, oldest first, across
+/// all workspaces.
 ///
 /// The sweep that keeps auto-fix working reads these. Without it a failing
 /// check or a new conflict reaches zone only when somebody opens the chat
@@ -149,7 +154,11 @@ pub struct Watching {
 /// it cannot reach. A row whose run is still working is left in: deciding
 /// that is `consider`'s job, not this query's. An offline chat's pull
 /// requests are left out, since reading one asks GitHub on the chat's behalf.
-pub async fn watching<'e, E>(executor: E) -> DbResult<Vec<Watching>>
+///
+/// Zone's review of a head starts on a status read as well, and keeps GitHub's
+/// auto-merge off a head it has not cleared, so with it on every pull request
+/// is read whether or not it fixes itself.
+pub async fn watching<'e, E>(executor: E, review: bool) -> DbResult<Vec<Watching>>
 where
     E: Executor<'e, Database = Postgres>,
 {
@@ -158,12 +167,13 @@ where
              SELECT ",
         columns!(),
         "     FROM chat_pull_requests
-             WHERE dismissed_at IS NULL AND auto_fix AND auto_fix_by IS NOT NULL
+             WHERE dismissed_at IS NULL AND ($1 OR (auto_fix AND auto_fix_by IS NOT NULL))
          ) AS pull_requests
          JOIN chats ON chats.id = pull_requests.chat_id
          WHERE chats.workspace_id IS NOT NULL AND NOT chats.offline
          ORDER BY pull_requests.created_at, pull_requests.id"
     ))
+    .bind(review)
     .fetch_all(executor)
     .await
 }
@@ -257,6 +267,28 @@ where
     .bind(id)
     .bind(auto_fix)
     .bind(user)
+    .fetch_optional(executor)
+    .await
+}
+
+/// Has Zone merge the pull request once it is ready to merge, or with `false`
+/// leaves merging it to whoever does.
+pub async fn set_auto_merge<'e, E>(
+    executor: E,
+    chat_id: Uuid,
+    id: Uuid,
+    auto_merge: bool,
+) -> DbResult<Option<PullRequestRow>>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query_as(concat!(
+        "UPDATE chat_pull_requests SET auto_merge = $3 WHERE chat_id = $1 AND id = $2 RETURNING ",
+        columns!()
+    ))
+    .bind(chat_id)
+    .bind(id)
+    .bind(auto_merge)
     .fetch_optional(executor)
     .await
 }
@@ -1066,7 +1098,9 @@ mod tests {
             .id;
         let orphan = numbered(&pool, workspaceless, 10, Some(user)).await;
 
-        let read = watching(&pool).await.expect("the watched pull requests");
+        let read = watching(&pool, false)
+            .await
+            .expect("the watched pull requests");
 
         let ids: Vec<Uuid> = read.iter().map(|one| one.row.id).collect();
         assert!(
@@ -1096,6 +1130,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_review_on_the_sweep_reads_pull_requests_that_do_not_fix_themselves() {
+        let pool = pool().await;
+        let (workspace, _) = member(&pool).await;
+        let chat = create_chat(&pool, Some(workspace), "Changes", "qwen3:8b", false, true)
+            .await
+            .expect("a chat")
+            .id;
+        let unwatched = numbered(&pool, chat, 13, None).await;
+        let dismissed = numbered(&pool, chat, 14, None).await;
+        dismiss(&pool, chat, dismissed, true)
+            .await
+            .expect("the dismissal");
+
+        let reviewed: Vec<Uuid> = watching(&pool, true)
+            .await
+            .expect("the watched pull requests")
+            .into_iter()
+            .map(|one| one.row.id)
+            .collect();
+        let fixed: Vec<Uuid> = watching(&pool, false)
+            .await
+            .expect("the watched pull requests")
+            .into_iter()
+            .map(|one| one.row.id)
+            .collect();
+
+        assert!(
+            reviewed.contains(&unwatched),
+            "a head nobody fixes still needs its review"
+        );
+        assert!(
+            !reviewed.contains(&dismissed),
+            "a dismissed pull request is gone"
+        );
+        assert!(!fixed.contains(&unwatched));
+    }
+
+    #[tokio::test]
     async fn the_sweep_leaves_an_offline_chats_pull_requests_alone() {
         let pool = pool().await;
         let (workspace, user) = member(&pool).await;
@@ -1115,7 +1187,9 @@ mod tests {
         let watched = numbered(&pool, online, 11, Some(user)).await;
         let withheld = numbered(&pool, offline, 12, Some(user)).await;
 
-        let read = watching(&pool).await.expect("the watched pull requests");
+        let read = watching(&pool, true)
+            .await
+            .expect("the watched pull requests");
 
         let ids: Vec<Uuid> = read.iter().map(|one| one.row.id).collect();
         assert!(

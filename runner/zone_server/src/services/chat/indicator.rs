@@ -335,6 +335,7 @@ mod tests {
             auto_fix_run_id: None,
             auto_fix_by: None,
             auto_fix_head: None,
+            auto_merge: false,
             auto_fixing: false,
             offline: false,
         }
@@ -360,6 +361,7 @@ mod tests {
             merge_unavailable: None,
             threads: open_threads.map(|open| Threads { open, resolved: 0 }),
             comments: None,
+            review: None,
             observed_at: Utc::now(),
         }
     }

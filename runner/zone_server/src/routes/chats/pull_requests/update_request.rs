@@ -9,7 +9,8 @@ pub struct UpdateRequest {
     pub dismissed: Option<bool>,
     /// Make it a draft, or with `false` mark it ready for review.
     pub draft: Option<bool>,
-    /// Turn GitHub's auto-merge on or off.
+    /// Turn auto-merge on or off: GitHub's own, or Zone's merge once the head is
+    /// reviewed while Zone reviews every head.
     pub auto_merge: Option<bool>,
     /// Start a run to fix it whenever it fails or cannot merge, or with
     /// `false` leave it alone.

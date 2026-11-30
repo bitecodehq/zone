@@ -4,6 +4,7 @@ use serde::Serialize;
 use super::auto_merge::AutoMerge;
 use super::checks::Checks;
 use super::mergeable::Mergeable;
+use super::review::Review;
 use super::state::State;
 use super::threads::Threads;
 
@@ -29,6 +30,9 @@ pub struct Status {
     /// How many comments its conversation carries, GitHub's bots included,
     /// unless GitHub could not be asked.
     pub comments: Option<u32>,
+    /// Zone's independent review of its head, unless that is turned off or it
+    /// is no longer open.
+    pub review: Option<Review>,
     pub observed_at: DateTime<Utc>,
 }
 
@@ -38,8 +42,8 @@ impl Status {
     }
 
     /// Whether this pull request could be merged as it stands: open and out of
-    /// draft, every check passing, nothing in the way of the merge, and no
-    /// review thread left unresolved.
+    /// draft, every check passing, nothing in the way of the merge, no review
+    /// thread left unresolved, and its head reviewed with nothing found.
     ///
     /// Every part of that has to have been read. Checks that could not be
     /// reached, or threads GitHub would not list in full, leave this false,
@@ -50,12 +54,21 @@ impl Status {
             && self.checks == Checks::Passing
             && self.mergeable == Mergeable::Clean
             && self.threads.is_some_and(|threads| threads.open == 0)
+            && self.review.as_ref().is_none_or(Review::clears)
+    }
+
+    /// This status with Zone's `review` of its head.
+    pub fn reviewed(mut self, review: Option<Review>) -> Self {
+        self.review = review;
+        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::auto_projects::Finding;
+    use crate::db::chat_pull_request_reviews::{Phase, Verdict};
 
     fn ready() -> Status {
         Status {
@@ -75,6 +88,7 @@ mod tests {
                 resolved: 4,
             }),
             comments: Some(2),
+            review: None,
             observed_at: Utc::now(),
         }
     }
@@ -167,8 +181,62 @@ mod tests {
                     ..ready()
                 },
             ),
+            (
+                "a head Zone has not reviewed",
+                Status {
+                    review: Some(Review::unreviewed()),
+                    ..ready()
+                },
+            ),
+            (
+                "a head whose review found something",
+                Status {
+                    review: Some(objecting()),
+                    ..ready()
+                },
+            ),
         ] {
             assert!(!status.ready_to_merge(), "{reason} read as ready to merge");
+        }
+    }
+
+    fn objecting() -> Review {
+        Review {
+            phase: Phase::Reviewed,
+            reviewer: Some("gemma3:27b".to_string()),
+            verdict: Some(Verdict::RequestChanges),
+            summary: Some("The total ignores tax.".to_string()),
+            findings: vec![Finding {
+                id: "r1-1".to_string(),
+                severity: "major".to_string(),
+                file: None,
+                line: None,
+                title: "Tax is ignored".to_string(),
+                detail: String::new(),
+                thread_id: None,
+                reviewer: None,
+            }],
+            reason: None,
+            reviewed_at: Some(Utc::now()),
+        }
+    }
+
+    #[test]
+    fn a_head_a_bot_reviewed_or_zone_approved_is_ready() {
+        for phase in [Phase::Bot, Phase::Reviewed] {
+            let review = Review {
+                phase,
+                verdict: Some(Verdict::Approve),
+                ..Review::unreviewed()
+            };
+            assert!(
+                Status {
+                    review: Some(review),
+                    ..ready()
+                }
+                .ready_to_merge(),
+                "{phase:?}"
+            );
         }
     }
 }

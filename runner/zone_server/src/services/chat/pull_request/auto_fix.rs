@@ -11,38 +11,23 @@
 //! pull request broken, so once the claimed run settles and the complaint is
 //! still there, another starts. Auto-fix keeps going until the checks pass,
 //! and only one run is ever in flight, so it cannot spin faster than a run
-//! takes to finish.
+//! takes to finish. Findings from Zone's own review are a complaint too, but
+//! only for as many reviewed heads as an auto project gets review rounds, so
+//! a reviewer that always finds something cannot keep runs going forever.
 
 use abnegate_vcs::{BranchName, CommitSha, GitService};
 use uuid::Uuid;
 
-use super::checks::Checks;
-use super::mergeable::Mergeable;
+use super::complaint::Complaint;
 use super::state::State;
 use super::status::Status;
+use crate::db::chat_pull_request_reviews;
 use crate::db::chat_pull_requests::{self, Claim, PullRequestRow};
 use crate::db::projects;
 use crate::db::sources;
 use crate::db::tasks::{Create, Origin};
 use crate::services::chat::notice;
 use crate::state::AppState;
-
-/// Why a pull request wants fixing, in the words the run is asked to act on.
-fn complaint(status: &Status) -> Option<&'static str> {
-    if !status.open() {
-        return None;
-    }
-    match (status.checks, status.mergeable) {
-        // A conflict outranks a failing check: the checks that ran did so
-        // against a merge that no longer applies, so the conflict is first.
-        (_, Mergeable::Conflicted) => Some("it conflicts with its base branch"),
-        (Checks::Failing, _) => Some("its checks are failing"),
-        // Pending, passing, absent or unreadable checks on a mergeable branch
-        // are not a complaint. Pending especially: a run started here would be
-        // fixing a verdict that has not arrived.
-        _ => None,
-    }
-}
 
 /// Starts a run to fix `row` on its head `branch` when its fresh `status` asks
 /// for one and no run of its own is still working, and leaves `row` saying
@@ -72,9 +57,12 @@ pub async fn consider(
     if row.auto_fix_head.as_deref() == Some(head.as_str()) {
         return;
     }
-    let Some(complaint) = complaint(status) else {
+    let Some(complaint) = Complaint::of(status) else {
         return;
     };
+    if matches!(complaint, Complaint::Findings(_)) && !rounds_left(state, row).await {
+        return;
+    }
     let Some(actor) = row.auto_fix_by else {
         tracing::warn!(pull_request = %row.id, "auto-fix is on with no one to act as");
         return;
@@ -98,7 +86,7 @@ pub async fn consider(
         route,
         branch,
         head,
-        complaint,
+        complaint: &complaint,
     };
     match start(state, workspace_id, row, status, &fix).await {
         Ok(Some(run_id)) => {
@@ -114,6 +102,23 @@ pub async fn consider(
         }
         Err(error) => {
             tracing::warn!(pull_request = %row.id, %error, "could not start an auto-fix run");
+        }
+    }
+}
+
+/// Whether the pull request has been through fewer reviewed heads than an
+/// auto project gets review rounds, so its findings may start another run.
+async fn rounds_left(state: &AppState, row: &PullRequestRow) -> bool {
+    let rounds = i64::from(state.config().auto.max_review_rounds);
+    match chat_pull_request_reviews::reviewed(state.db(), row.id).await {
+        Ok(reviewed) if reviewed <= rounds => true,
+        Ok(reviewed) => {
+            tracing::debug!(pull_request = %row.id, reviewed, "review findings start no more fix runs on this pull request");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(pull_request = %row.id, %error, "could not count a pull request's reviews");
+            false
         }
     }
 }
@@ -209,7 +214,7 @@ struct Fix<'a> {
     route: Route,
     branch: &'a BranchName,
     head: &'a CommitSha,
-    complaint: &'a str,
+    complaint: &'a Complaint,
 }
 
 /// Claims `row` for a new run and sets that run going, answering with its id,
@@ -223,6 +228,7 @@ async fn start(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let title = format!("Fix {}/{} #{}", row.owner, row.repo, row.number);
     let description = prompt(row, status, fix.complaint);
+    let reason = fix.complaint.reason();
     let project_ids = fix.route.projects();
     let task = Create {
         workspace_id,
@@ -245,13 +251,9 @@ async fn start(
         head: fix.head.as_str(),
         url: &row.url,
     };
-    let Some(started) = chat_pull_requests::start_auto_fix(
-        state.db(),
-        &claim,
-        &task,
-        &starting(row, fix.complaint),
-    )
-    .await?
+    let Some(started) =
+        chat_pull_requests::start_auto_fix(state.db(), &claim, &task, &starting(row, &reason))
+            .await?
     else {
         return Ok(None);
     };
@@ -404,8 +406,8 @@ const ACCEPTANCE: &str = "The pull request's checks pass, it merges without conf
      unresolved review comment is either addressed in the branch or answered saying why it was \
      not. No existing test is weakened or deleted to make a check pass.";
 
-fn prompt(row: &PullRequestRow, status: &Status, complaint: &str) -> String {
-    format!(
+fn prompt(row: &PullRequestRow, status: &Status, complaint: &Complaint) -> String {
+    let mut prompt = format!(
         "# Fix pull request #{number}\n\n\
          {url}\n\n\
          This pull request is set to fix itself, and {complaint}.\n\n\
@@ -422,15 +424,28 @@ fn prompt(row: &PullRequestRow, status: &Status, complaint: &str) -> String {
          What GitHub last reported: checks {checks:?}, mergeability {mergeable:?}.",
         number = row.number,
         url = row.url,
-        complaint = complaint,
+        complaint = complaint.reason(),
         checks = status.checks,
         mergeable = status.mergeable,
-    )
+    );
+    if let Some(brief) = complaint.brief() {
+        prompt.push_str(
+            "\n\n## What Zone's independent review found\n\nAddress every finding below. Where you \
+             disagree with one, say why in your report instead of changing the code.\n\n",
+        );
+        prompt.push_str(&brief);
+    }
+    prompt
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::checks::Checks;
+    use super::super::mergeable::Mergeable;
+    use super::super::review::Review;
     use super::*;
+    use crate::db::auto_projects::Finding;
+    use crate::db::chat_pull_request_reviews::{Judged, Phase, Verdict};
     use crate::db::chat_pull_requests::NewPullRequest;
     use crate::db::chats::create_chat;
     use crate::db::sources::testing::Installation;
@@ -451,20 +466,26 @@ mod tests {
             mergeable,
             auto_merge: super::super::auto_merge::AutoMerge {
                 enabled: false,
+                held: false,
                 unavailable: None,
             },
             draft_unavailable: None,
             merge_unavailable: None,
             threads: None,
             comments: None,
+            review: None,
             observed_at: Utc::now(),
         }
+    }
+
+    fn complaint(status: &Status) -> Option<String> {
+        Complaint::of(status).map(|complaint| complaint.reason())
     }
 
     #[test]
     fn a_failing_check_is_a_complaint() {
         assert_eq!(
-            complaint(&status(Checks::Failing, Mergeable::Unstable)),
+            complaint(&status(Checks::Failing, Mergeable::Unstable)).as_deref(),
             Some("its checks are failing")
         );
     }
@@ -472,7 +493,7 @@ mod tests {
     #[test]
     fn a_conflict_outranks_a_failing_check() {
         assert_eq!(
-            complaint(&status(Checks::Failing, Mergeable::Conflicted)),
+            complaint(&status(Checks::Failing, Mergeable::Conflicted)).as_deref(),
             Some("it conflicts with its base branch")
         );
     }
@@ -567,6 +588,40 @@ mod tests {
     }
 
     #[test]
+    fn a_head_its_review_holds_back_proves_nothing() {
+        for review in [Review::unreviewed(), objecting()] {
+            let mut held = settled();
+            held.review = Some(review);
+            assert!(!proven(&held));
+        }
+    }
+
+    fn finding() -> Finding {
+        Finding {
+            id: "r1-1".to_string(),
+            severity: "major".to_string(),
+            file: Some("src/cart.ts".to_string()),
+            line: Some(3),
+            title: "Tax is ignored".to_string(),
+            detail: "Add it to the total.".to_string(),
+            thread_id: None,
+            reviewer: None,
+        }
+    }
+
+    fn objecting() -> Review {
+        Review {
+            phase: Phase::Reviewed,
+            reviewer: Some("gemma3:27b".to_string()),
+            verdict: Some(Verdict::RequestChanges),
+            summary: Some("The total ignores tax.".to_string()),
+            findings: vec![finding()],
+            reason: None,
+            reviewed_at: Some(Utc::now()),
+        }
+    }
+
+    #[test]
     fn a_pull_request_closed_unmerged_proves_nothing() {
         let mut closed = settled();
         closed.state = State::Closed;
@@ -604,6 +659,7 @@ mod tests {
             auto_fix_run_id: None,
             auto_fix_by: None,
             auto_fix_head: None,
+            auto_merge: false,
             auto_fixing: false,
             offline: false,
         }
@@ -891,6 +947,84 @@ mod tests {
         assert_eq!(
             row.auto_fix_run_id, None,
             "a run with no way to push would only spin"
+        );
+    }
+
+    fn held() -> Status {
+        let mut held = status(Checks::Passing, Mergeable::Clean);
+        held.review = Some(objecting());
+        held
+    }
+
+    #[tokio::test]
+    async fn review_findings_set_a_fix_run_going_with_them_as_its_brief() {
+        let pool =
+            PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("isolated test database"))
+                .await
+                .expect("the test database accepts connections");
+        let (workspace, mut row) = watched(&pool, Some("https://github.com/acme/widgets")).await;
+        let state = AppState::new(AppState::for_tests().config().clone(), pool.clone(), None);
+        let branch = BranchName::parse("fix/widgets").expect("a branch");
+        let head = CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("a head");
+
+        consider(&state, workspace, &mut row, &held(), &branch, &head).await;
+
+        let run = row
+            .auto_fix_run_id
+            .expect("findings on a passing head claim a run");
+        let task: String = sqlx::query_scalar(
+            "SELECT tasks.description FROM tasks JOIN task_runs ON task_runs.task_id = tasks.id WHERE task_runs.id = $1",
+        )
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .expect("the run's task");
+        assert!(
+            task.contains("Zone's independent review of its head found 1 finding"),
+            "{task}"
+        );
+        assert!(task.contains("`src/cart.ts:3`: Tax is ignored"), "{task}");
+    }
+
+    #[tokio::test]
+    async fn findings_start_no_more_runs_once_the_review_rounds_are_spent() {
+        let pool =
+            PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("isolated test database"))
+                .await
+                .expect("the test database accepts connections");
+        let (workspace, mut row) = watched(&pool, Some("https://github.com/acme/widgets")).await;
+        let state = AppState::new(AppState::for_tests().config().clone(), pool.clone(), None);
+        let rounds = state.config().auto.max_review_rounds;
+        for round in 0..=rounds {
+            let head = format!("{round:040x}");
+            chat_pull_request_reviews::sight(&pool, row.id, &head, false)
+                .await
+                .expect("a sighting");
+            let claimed = chat_pull_request_reviews::claim(&pool, row.id, &head, Duration::ZERO)
+                .await
+                .expect("the claim")
+                .expect("the review");
+            chat_pull_request_reviews::finish(
+                &pool,
+                claimed.id,
+                &Judged {
+                    reviewer: "gemma3:27b".to_string(),
+                    verdict: Verdict::RequestChanges,
+                    summary: String::new(),
+                    findings: vec![finding()],
+                },
+            )
+            .await
+            .expect("the verdict");
+        }
+        let branch = BranchName::parse("fix/widgets").expect("a branch");
+        let head = CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("a head");
+
+        consider(&state, workspace, &mut row, &held(), &branch, &head).await;
+
+        assert_eq!(
+            row.auto_fix_run_id, None,
+            "a reviewer that always finds something cannot keep runs going forever"
         );
     }
 }
