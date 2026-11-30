@@ -294,7 +294,7 @@ async fn test_get_invitation_by_token_returns_none_for_accepted() {
         .expect("Failed to create user")
         .id;
 
-    invitations::accept_invitation(&pool, &token, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id)
         .await
         .expect("Failed to accept invitation");
 
@@ -360,7 +360,7 @@ async fn test_accept_invitation_adds_user_to_org_and_workspaces() {
         .id;
 
     // Accept invitation
-    invitations::accept_invitation(&pool, &token, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id)
         .await
         .expect("Failed to accept invitation");
 
@@ -373,22 +373,16 @@ async fn test_accept_invitation_adds_user_to_org_and_workspaces() {
     assert_eq!(org_member.role, organization_members::OrgRole::Admin);
 
     // Verify user is added to both workspaces
-    let ws_role_1 = zone_server::db::workspace_members::get_role(&pool, user_id, workspace_id_1)
-        .await
-        .expect("Failed to get workspace role");
-
-    let ws_role_2 = zone_server::db::workspace_members::get_role(&pool, user_id, workspace_id_2)
-        .await
-        .expect("Failed to get workspace role");
-
-    assert_eq!(
-        ws_role_1,
-        Some(zone_server::db::workspace_members::WorkspaceRole::Member)
-    );
-    assert_eq!(
-        ws_role_2,
-        Some(zone_server::db::workspace_members::WorkspaceRole::Member)
-    );
+    for workspace_id in [workspace_id_1, workspace_id_2] {
+        let role = zone_server::db::workspace_members::membership(&pool, workspace_id, user_id)
+            .await
+            .expect("Failed to read workspace membership")
+            .map(|membership| membership.role);
+        assert_eq!(
+            role,
+            Some(zone_server::db::workspace_members::WorkspaceRole::Member)
+        );
+    }
 }
 
 #[tokio::test]
@@ -418,7 +412,7 @@ async fn test_accept_invitation_marks_accepted_timestamp() {
     let before_accept = Utc::now() - chrono::Duration::seconds(2); // Allow 2s tolerance for clock skew
 
     // Accept invitation
-    invitations::accept_invitation(&pool, &token, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id)
         .await
         .expect("Failed to accept invitation");
 
@@ -475,7 +469,8 @@ async fn test_accept_invitation_fails_for_expired_token() {
         .id;
 
     // Try to accept expired invitation
-    let result = invitations::accept_invitation(&pool, &token, user_id).await;
+    let result =
+        invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id).await;
 
     assert!(result.is_err(), "Should not accept expired invitation");
 }
@@ -505,12 +500,13 @@ async fn test_accept_invitation_fails_for_already_accepted() {
         .id;
 
     // Accept invitation first time
-    invitations::accept_invitation(&pool, &token, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id)
         .await
         .expect("Failed to accept invitation");
 
     // Try to accept again
-    let result = invitations::accept_invitation(&pool, &token, user_id).await;
+    let result =
+        invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id).await;
 
     assert!(
         result.is_err(),
@@ -562,7 +558,7 @@ async fn test_list_pending_invitations() {
         .expect("Failed to create user")
         .id;
 
-    invitations::accept_invitation(&pool, &token3, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token3, user_id)
         .await
         .expect("Failed to accept invitation");
 
@@ -682,7 +678,7 @@ async fn test_get_pending_invitation_for_email_returns_none_for_accepted() {
         .expect("Failed to create user")
         .id;
 
-    invitations::accept_invitation(&pool, &token, user_id)
+    invitations::accept_invitation(&mut pool.acquire().await.unwrap(), &token, user_id)
         .await
         .expect("Failed to accept invitation");
 

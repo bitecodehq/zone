@@ -78,6 +78,7 @@ pub mod actions {
     pub const WORKSPACE_CREATED: &str = "workspace.created";
     pub const WORKSPACE_UPDATED: &str = "workspace.updated";
     pub const WORKSPACE_DELETED: &str = "workspace.deleted";
+    pub const WORKSPACE_OWNER_SEATED: &str = "workspace.owner_seated";
 
     pub const PROJECT_CREATED: &str = "project.created";
     pub const PROJECT_UPDATED: &str = "project.updated";
@@ -141,6 +142,40 @@ pub mod actions {
     pub const AUDIT_RETENTION_UPDATED: &str = "audit_retention.updated";
     pub const AUDIT_RETENTION_APPLIED: &str = "audit_retention.applied";
     pub const AUDIT_EXPORT_DOWNLOADED: &str = "audit_export.downloaded";
+
+    pub const ROLE_CREATED: &str = "role.created";
+    pub const ROLE_UPDATED: &str = "role.updated";
+    pub const ROLE_DELETED: &str = "role.deleted";
+
+    pub const BUDGET_CREATED: &str = "budget.created";
+    pub const BUDGET_UPDATED: &str = "budget.updated";
+    pub const BUDGET_DELETED: &str = "budget.deleted";
+    pub const BUDGET_THRESHOLD_REACHED: &str = "budget.threshold_reached";
+    pub const BUDGET_EXHAUSTED: &str = "budget.exhausted";
+    pub const SPEND_EXPORT_DOWNLOADED: &str = "spend_export.downloaded";
+
+    pub const SCIM_TOKEN_CREATED: &str = "scim_token.created";
+    pub const SCIM_TOKEN_ROTATED: &str = "scim_token.rotated";
+    pub const SCIM_TOKEN_REVOKED: &str = "scim_token.revoked";
+
+    pub const SCIM_GROUP_MAPPED: &str = "scim_group.mapped";
+    pub const SCIM_GROUP_UNMAPPED: &str = "scim_group.unmapped";
+    pub const SCIM_GROUP_CREATED: &str = "scim_group.created";
+    pub const SCIM_GROUP_UPDATED: &str = "scim_group.updated";
+    pub const SCIM_GROUP_DELETED: &str = "scim_group.deleted";
+
+    pub const SCIM_USER_CREATED: &str = "scim_user.created";
+    pub const SCIM_USER_UPDATED: &str = "scim_user.updated";
+    pub const SCIM_USER_DEACTIVATED: &str = "scim_user.deactivated";
+    pub const SCIM_USER_REACTIVATED: &str = "scim_user.reactivated";
+    pub const SCIM_USER_DELETED: &str = "scim_user.deleted";
+
+    pub const FLEET_POLICY_UPDATED: &str = "fleet_policy.updated";
+    pub const RUNNER_REGISTERED: &str = "runner.registered";
+    pub const RUNNER_UPDATED: &str = "runner.updated";
+    pub const RUNNER_REMOVED: &str = "runner.removed";
+    pub const RUNNER_LABELS_UPDATED: &str = "runner_labels.updated";
+    pub const FLEET_RUN_REFUSED: &str = "fleet.run_refused";
 }
 
 pub mod resources {
@@ -170,6 +205,15 @@ pub mod resources {
     pub const AUDIT_DESTINATION: &str = "audit_destination";
     pub const AUDIT_RETENTION: &str = "audit_retention";
     pub const AUDIT_EXPORT: &str = "audit_export";
+    pub const ROLE: &str = "role";
+    pub const BUDGET: &str = "budget";
+    pub const SPEND_EXPORT: &str = "spend_export";
+    pub const SCIM_TOKEN: &str = "scim_token";
+    pub const SCIM_GROUP: &str = "scim_group";
+    pub const FLEET_POLICY: &str = "fleet_policy";
+    pub const RUNNER: &str = "runner";
+    pub const ORGANIZATION_RUNNER_LABELS: &str = "organization_runner_labels";
+    pub const WORKSPACE_RUNNER_LABELS: &str = "workspace_runner_labels";
 }
 
 /// Log an action to the audit trail
@@ -565,4 +609,37 @@ pub async fn export_audit_logs_csv(
     }
 
     Ok(csv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_changes_are_recorded_under_the_role_wire_names() {
+        assert_eq!(actions::ROLE_CREATED, "role.created");
+        assert_eq!(actions::ROLE_UPDATED, "role.updated");
+        assert_eq!(actions::ROLE_DELETED, "role.deleted");
+        assert_eq!(resources::ROLE, "role");
+    }
+
+    #[test]
+    fn fleet_changes_are_recorded_under_the_fleet_wire_names() {
+        assert_eq!(actions::FLEET_POLICY_UPDATED, "fleet_policy.updated");
+        assert_eq!(actions::RUNNER_REGISTERED, "runner.registered");
+        assert_eq!(actions::RUNNER_UPDATED, "runner.updated");
+        assert_eq!(actions::RUNNER_REMOVED, "runner.removed");
+        assert_eq!(actions::RUNNER_LABELS_UPDATED, "runner_labels.updated");
+        assert_eq!(actions::FLEET_RUN_REFUSED, "fleet.run_refused");
+        assert_eq!(resources::FLEET_POLICY, "fleet_policy");
+        assert_eq!(resources::RUNNER, "runner");
+        assert_eq!(
+            resources::ORGANIZATION_RUNNER_LABELS,
+            "organization_runner_labels"
+        );
+        assert_eq!(
+            resources::WORKSPACE_RUNNER_LABELS,
+            "workspace_runner_labels"
+        );
+    }
 }

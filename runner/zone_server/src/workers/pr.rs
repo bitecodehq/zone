@@ -744,12 +744,7 @@ pub async fn repair_conflicts_for_task(state: &AppState, task_id: Uuid) -> Repai
         actor: None,
     };
     let refusal = resolved.as_ref().err().and_then(backend::Error::denial);
-    let (backend, route) = match repair_route(
-        route,
-        resolved,
-        backend::instance(state.config()),
-        state.config(),
-    ) {
+    let (backend, route) = match repaired(state, route, resolved).await {
         Ok(chosen) => chosen,
         Err(reason) => {
             if let Some(denial) = refusal {
@@ -952,6 +947,22 @@ async fn classify(state: &AppState, task: &tasks::TaskRow, report: &str) -> Opti
     Subject::parse(response.choices.first()?.message.content.as_deref()?)
 }
 
+/// [`repair_route`] on the instance this server runs, with a route moved onto the instance's
+/// LiteLLM attributed and held to its budget as every route over it is.
+async fn repaired(
+    state: &AppState,
+    route: Route,
+    resolved: Result<LlmBackend, backend::Error>,
+) -> Result<(LlmBackend, Route), String> {
+    let (backend, route) = repair_route(
+        route,
+        resolved,
+        backend::instance(state.config()),
+        state.config(),
+    )?;
+    Ok((backend, route.spent(state).await))
+}
+
 /// Where a repair's turns go: the workspace's endpoint when it runs over HTTP,
 /// else the instance's own endpoint, when the instance runs over HTTP. The
 /// instance's key only ever goes to the instance's host, and a workspace whose
@@ -1086,6 +1097,7 @@ fn head(worktree: &GitCheckout) -> CommitSha {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::fleet::claimant::Claimant;
 
     #[test]
     fn test_pr_creation_result_debug() {
@@ -1375,6 +1387,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_repair_moved_onto_the_instance_is_attributed_and_held_to_its_budget() {
+        use chrono::{TimeDelta, Utc};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use zone_enterprise::spend::{BUDGET_EXHAUSTED, Exhausted, Month, Scope};
+        use zone_enterprise::{Keyring, Payload, SigningKey, TrustedKey, sign};
+
+        use crate::services::route::Reason;
+        use crate::services::spend::Key;
+
+        const KEY_ID: &str = "test-1";
+        let litellm = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .respond_with(|request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+                let key = body["key"].as_str().unwrap_or_default();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "key": key, "token": Key::hash(key) }))
+            })
+            .mount(&litellm)
+            .await;
+        let database = crate::db::testing::Database::create("repair").await;
+        let pool = database.pool.clone();
+        let state = AppState::new(instance_config(&litellm.uri()), pool.clone(), None);
+        state.disable_mcp();
+        let signing = SigningKey::from_bytes(&[0x11; 32]);
+        state.install_keyring(
+            Keyring::new([TrustedKey::new(KEY_ID, signing.verifying_key().to_bytes()).unwrap()])
+                .unwrap(),
+        );
+        let now = Utc::now();
+        let license = sign(
+            &Payload {
+                id: Uuid::new_v4(),
+                customer: "Acme Ltd".into(),
+                seats: 3,
+                issued_at: now - TimeDelta::days(1),
+                expires_at: now + TimeDelta::days(365),
+                key_id: KEY_ID.into(),
+                subscription: None,
+                plan: None,
+            },
+            &signing,
+        );
+        crate::db::licenses::replace(&pool, &license)
+            .await
+            .expect("the license");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let organization = organizations::create_organization(&pool, "Repair", &suffix, None)
+            .await
+            .expect("an organization")
+            .id;
+        let workspace = workspaces::create_workspace(&pool, organization, "Repair", &suffix, None)
+            .await
+            .expect("a workspace")
+            .id;
+        sqlx::query(
+            "INSERT INTO organization_ai_settings (organization_id, provider, completions_routed) \
+             VALUES ($1, $2, true)",
+        )
+        .bind(organization)
+        .bind(crate::db::ai_settings::PROVIDER_CLAUDE_CODE)
+        .execute(&pool)
+        .await
+        .expect("the organization's AI settings");
+        sqlx::query(
+            "INSERT INTO budgets (organization_id, limit_microdollars, hard, exhausted_month) \
+             VALUES ($1, 1, true, $2)",
+        )
+        .bind(organization)
+        .bind(Month::current().date())
+        .execute(&pool)
+        .await
+        .expect("a used-up hard budget");
+
+        let route = Route::for_workspace(&state, workspace).await;
+        let agent = route
+            .endpoint()
+            .map(|endpoint| endpoint.key().expose().to_string());
+        let (backend, blocked) = repaired(&state, route.clone(), Ok(claude()))
+            .await
+            .expect("the instance runs over HTTP");
+        sqlx::query("UPDATE budgets SET exhausted_month = NULL")
+            .execute(&pool)
+            .await
+            .expect("the budget raised");
+        let (_, attributed) = repaired(&state, route, Ok(claude()))
+            .await
+            .expect("the instance runs over HTTP");
+        let key = attributed
+            .endpoint()
+            .map(|endpoint| endpoint.key().expose().to_string());
+        database.remove().await;
+
+        assert_eq!(
+            agent.as_deref(),
+            Ok(INSTANCE_KEY),
+            "a coding agent's route is neither attributed nor held to a budget"
+        );
+        assert!(matches!(backend, LlmBackend::Http));
+        let unusable = blocked
+            .endpoint()
+            .expect_err("a repair on the instance's LiteLLM is held to its organization's budget");
+        assert_eq!(
+            unusable.reason,
+            Reason::Exhausted(Exhausted {
+                scope: Scope::Organization
+            })
+        );
+        assert_eq!(unusable.code(), Some(BUDGET_EXHAUSTED));
+        assert_eq!(
+            key.as_deref(),
+            Ok(Key::derive(state.master_key(), workspace, None)
+                .secret
+                .expose()),
+            "a repair on the instance's LiteLLM is sent under its workspace's automation key"
+        );
+    }
+
     use crate::db::{organizations, projects, users, workspace_members, workspaces};
     use abnegate_secret::MasterKey;
     use sqlx::PgPool;
@@ -1428,15 +1561,13 @@ mod tests {
             )
             .await
             .unwrap();
-            workspace_members::add_member(
+            crate::db::testing::seat(
                 &pool,
                 workspace.id,
                 user.id,
                 workspace_members::WorkspaceRole::Member,
-                None,
             )
-            .await
-            .unwrap();
+            .await;
             let project = projects::create_project(&pool, "Repository", None, Some(workspace.id))
                 .await
                 .unwrap();
@@ -1467,7 +1598,12 @@ mod tests {
                 .await
                 .unwrap();
             let owner = Uuid::new_v4();
-            assert!(tasks::claim_task_run(&pool, run.id, owner).await.unwrap());
+            assert!(
+                tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
+                    .await
+                    .unwrap()
+                    .claimed()
+            );
             let execution = tasks::Execution {
                 task: task.id,
                 run: run.id,
@@ -1738,6 +1874,7 @@ mod tests {
 mod publication_tests {
     use super::tests::{Fixture, fixture_git as git};
     use super::*;
+    use crate::db::fleet::claimant::Claimant;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2802,9 +2939,15 @@ mod publication_tests {
         fixture.execution.run = run.id;
         fixture.execution.owner = uuid::Uuid::new_v4();
         assert!(
-            tasks::claim_task_run(fixture.state.db(), run.id, fixture.execution.owner)
-                .await
-                .unwrap()
+            tasks::claim_task_run(
+                fixture.state.db(),
+                run.id,
+                fixture.execution.owner,
+                Claimant::UNENFORCED
+            )
+            .await
+            .unwrap()
+            .claimed()
         );
         std::fs::remove_dir_all(&fixture.path).unwrap();
         git(

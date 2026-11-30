@@ -57,14 +57,17 @@ use crate::agent::wait::Waited;
 use crate::agent::wait::Waiting;
 use crate::config::ModelBackend;
 use crate::db::audit::actions;
+use crate::db::fleet::claim::Outcome;
 use crate::db::task_tool_calls;
 use crate::db::tasks;
+use crate::db::workspace_members;
 use crate::services::backend;
 use crate::services::backend::Resolved;
 use crate::services::chat::session;
 use crate::services::chat::session::RunContext;
 use crate::services::endpoint::Endpoint;
 use crate::services::failure::unreachable;
+use crate::services::fleet;
 use crate::services::login::identity::LoginIdentity;
 use crate::services::login::router;
 use crate::services::policy;
@@ -88,8 +91,10 @@ use crate::workers::pr::create_pr_for_task;
 use zone_context::context::SearchResultWithAnalysis;
 
 mod halt;
+pub(crate) mod handoff;
 mod handover;
 mod meter;
+mod queue;
 mod seat;
 pub(crate) mod stop;
 mod unprepared;
@@ -172,10 +177,28 @@ fn get_semaphore() -> &'static Arc<Semaphore> {
     TASK_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)))
 }
 
+/// How many more task runs this process should take on: a slot for each free
+/// one, and a queue as deep as the slots less the executions already queued.
+/// A run claimed while every slot is busy waits for one, heartbeating.
+pub(crate) fn capacity() -> usize {
+    (get_semaphore().available_permits() + MAX_CONCURRENT_TASKS).saturating_sub(queue::queued())
+}
+
 /// Serializes every test that takes execution permits out of the shared
 /// semaphore, so none of them measures another's capacity as its own.
 #[cfg(test)]
-static EXECUTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static EXECUTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Every execution slot, for a test that holds [`EXECUTION`] and needs this
+/// process saturated.
+#[cfg(test)]
+pub(crate) async fn saturate() -> OwnedSemaphorePermit {
+    get_semaphore()
+        .clone()
+        .acquire_many_owned(MAX_CONCURRENT_TASKS as u32)
+        .await
+        .expect("the execution semaphore is never closed")
+}
 
 /// One execution slot out of [`MAX_CONCURRENT_TASKS`], given back while the run
 /// it belongs to is parked on a question.
@@ -187,7 +210,7 @@ struct Permit(std::sync::Mutex<Option<OwnedSemaphorePermit>>);
 
 impl Permit {
     async fn acquire() -> Result<Self, AcquireError> {
-        let permit = get_semaphore().clone().acquire_owned().await?;
+        let permit = queue::waiting(get_semaphore().clone().acquire_owned()).await?;
         Ok(Self(std::sync::Mutex::new(Some(permit))))
     }
 
@@ -199,7 +222,7 @@ impl Permit {
     async fn yielded<T>(&self, waiting: impl Future<Output = T>) -> Result<T, AcquireError> {
         drop(self.held().take());
         let value = waiting.await;
-        let reacquired = get_semaphore().clone().acquire_owned().await?;
+        let reacquired = queue::waiting(get_semaphore().clone().acquire_owned()).await?;
         *self.held() = Some(reacquired);
         Ok(value)
     }
@@ -954,14 +977,9 @@ pub async fn execute_task_run(state: &AppState, run_id: Uuid, task_id: Uuid) {
     };
     if let Some(actor) = run.triggered_by {
         let allowed = match tasks::get_task(state.db(), task_id).await {
-            Ok(Some(task)) => crate::db::workspace_members::has_role_or_higher(
-                state.db(),
-                actor,
-                task.workspace_id,
-                crate::db::workspace_members::WorkspaceRole::Member,
-            )
-            .await
-            .unwrap_or(false),
+            Ok(Some(task)) => workspace_members::can_write(state.db(), task.workspace_id, actor)
+                .await
+                .unwrap_or(false),
             _ => false,
         };
         if !allowed {
@@ -977,11 +995,19 @@ pub async fn execute_task_run(state: &AppState, run_id: Uuid, task_id: Uuid) {
         }
     }
     let signal = stop::register(run_id);
-    if !matches!(
-        tasks::claim_task_run(state.db(), run.id, owner).await,
-        Ok(true)
-    ) {
-        return;
+    let claimant = fleet::claimant(state).await;
+    match tasks::claim_task_run(state.db(), run.id, owner, claimant).await {
+        Ok(Outcome::Claimed) => {}
+        Ok(Outcome::Unavailable) => return,
+        Ok(Outcome::Refused(shortfall)) => {
+            drop(signal);
+            handoff::hand_off(state, &run, claimant, shortfall).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "Could not claim the task run");
+            return;
+        }
     }
     let execution = tasks::Execution {
         task: task_id,
@@ -3601,6 +3627,102 @@ mod tests {
         assert!(Arc::ptr_eq(get_semaphore(), get_semaphore()));
     }
 
+    /// The worker re-checks the trigger through its custom role: a viewer
+    /// holding `workspace:write` gets the run claimed, and once the role is
+    /// narrowed to the base the next run fails before it is claimed.
+    #[tokio::test]
+    async fn the_worker_follows_the_triggers_custom_role() {
+        use crate::auth::{Permission, Scope};
+        use crate::db::testing::Tenant;
+
+        let _execution = EXECUTION.lock().await;
+        let tenant = Tenant::new().await;
+        let pool = tenant.pool.clone();
+        let actor = tenant.workspace_holder(&[Permission::WorkspaceWrite]).await;
+        let task = tasks::create_task_as(
+            &pool,
+            tenant.workspace,
+            &[],
+            "Custom trigger",
+            "Must not run",
+            None,
+            None,
+            true,
+            None,
+            Some(actor),
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(AppState::for_tests().config().clone(), pool.clone(), None);
+
+        let refused = tasks::create_task_run_as(&pool, task.id, Some(actor))
+            .await
+            .unwrap();
+        let reading = tenant.custom_role(Scope::Workspace, &[]).await;
+        tenant.hold_workspace_role(actor, reading).await;
+        execute_task_run(&state, refused.id, task.id).await;
+        let refused = tasks::get_task_run(&pool, refused.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let writing = tenant
+            .custom_role(Scope::Workspace, &[Permission::WorkspaceWrite])
+            .await;
+        tenant.hold_workspace_role(actor, writing).await;
+        let admitted = tasks::create_task_run_as(&pool, task.id, Some(actor))
+            .await
+            .unwrap();
+        let held = get_semaphore()
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_TASKS as u32)
+            .await
+            .unwrap();
+        let execution = tokio::spawn({
+            let state = state.clone();
+            async move { execute_task_run(&state, admitted.id, task.id).await }
+        });
+        let claimed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let owned: bool =
+                    sqlx::query_scalar("SELECT owner IS NOT NULL FROM task_runs WHERE id = $1")
+                        .bind(admitted.id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                if owned {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let stopped = tasks::stop_task_run_authorized(&pool, actor, admitted.id)
+            .await
+            .unwrap();
+        stop::request(admitted.id);
+        tokio::time::timeout(Duration::from_secs(5), execution)
+            .await
+            .expect("a stop ends the run")
+            .unwrap();
+        drop(held);
+        tenant.cleanup().await;
+
+        assert_eq!(refused.status, "failed");
+        assert_eq!(
+            refused.error_message.as_deref(),
+            Some("Workspace write access required")
+        );
+        assert!(
+            claimed.is_ok(),
+            "the worker never claimed a custom writer's run"
+        );
+        assert!(
+            matches!(stopped, tasks::Mutation::Applied(tasks::Stop::Stopped(_))),
+            "the custom writer's run was not live to stop"
+        );
+    }
+
     #[tokio::test]
     async fn test_database_task_callback_creation() {
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -4037,15 +4159,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task(
             &pool,
             workspace.id,
@@ -4185,15 +4305,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task(
             &pool,
             workspace.id,
@@ -4417,15 +4535,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task(
             &pool,
             workspace.id,
@@ -4550,15 +4666,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task(
             &pool,
             workspace.id,
@@ -4824,15 +4938,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task_as(
             &pool,
             workspace.id,
@@ -4995,15 +5107,13 @@ mod tests {
             )
             .await
             .unwrap();
-            workspace_members::add_member(
+            crate::db::testing::seat(
                 &pool,
                 workspace.id,
                 user.id,
                 workspace_members::WorkspaceRole::Member,
-                None,
             )
-            .await
-            .unwrap();
+            .await;
             let task = tasks::create_task_as(
                 &pool,
                 workspace.id,
@@ -5151,6 +5261,33 @@ mod retry_tests {
     async fn semaphore_starts_with_every_permit_available() {
         let _execution = EXECUTION.lock().await;
         assert_eq!(get_semaphore().available_permits(), MAX_CONCURRENT_TASKS);
+    }
+
+    #[tokio::test]
+    async fn a_saturated_runner_still_takes_a_queue_as_deep_as_its_slots() {
+        let _execution = EXECUTION.lock().await;
+        let slots = saturate().await;
+        assert_eq!(capacity(), MAX_CONCURRENT_TASKS);
+
+        let waiting: Vec<_> = (0..MAX_CONCURRENT_TASKS)
+            .map(|_| tokio::spawn(Permit::acquire()))
+            .collect();
+        while queue::queued() < MAX_CONCURRENT_TASKS {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(capacity(), 0, "a full queue takes nothing more");
+
+        for execution in waiting {
+            execution.abort();
+            let _ = execution.await;
+        }
+        assert_eq!(
+            queue::queued(),
+            0,
+            "an execution dropped while queued leaves the queue"
+        );
+        drop(slots);
+        assert_eq!(capacity(), 2 * MAX_CONCURRENT_TASKS);
     }
 
     #[tokio::test]
@@ -6425,6 +6562,7 @@ mod retry_tests {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
+    use crate::db::fleet::claimant::Claimant;
     use abnegate_agent::chat::NewEntry;
     use abnegate_llm::Role as LlmRole;
     use std::sync::Mutex;
@@ -6686,15 +6824,13 @@ mod watchdog_tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let task = tasks::create_task(
             &pool,
             workspace.id,
@@ -6710,7 +6846,12 @@ mod watchdog_tests {
         .unwrap();
         let run = tasks::create_task_run(&pool, task.id).await.unwrap();
         let owner = Uuid::new_v4();
-        assert!(tasks::claim_task_run(&pool, run.id, owner).await.unwrap());
+        assert!(
+            tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
+                .await
+                .unwrap()
+                .claimed()
+        );
         let state = AppState::new(crate::state::test_config(), pool.clone(), None);
         (pool, observed, state, run.id, owner)
     }
@@ -7302,15 +7443,13 @@ mod watchdog_tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let mut runs = Vec::new();
         for title in ["Parked asker", "Free runner"] {
             let task = tasks::create_task_as(
@@ -8272,6 +8411,7 @@ mod cli_tests {
     use crate::config::{AgentConfig, Config, ModelBackend};
     use crate::db::agent_logins::{self, Insert};
     use crate::db::ai_settings::{PROVIDER_CLAUDE_CODE, PROVIDER_CODEX};
+    use crate::db::fleet::claimant::Claimant;
     use crate::db::{organizations, users, workspace_members, workspaces};
     use crate::services::agent::home::CLAUDE_CODE_OAUTH_TOKEN;
     use crate::services::login::claude::Sealed;
@@ -8631,15 +8771,13 @@ mod cli_tests {
             )
             .await
             .unwrap();
-            workspace_members::add_member(
+            crate::db::testing::seat(
                 &pool,
                 workspace.id,
                 user.id,
                 workspace_members::WorkspaceRole::Member,
-                None,
             )
-            .await
-            .unwrap();
+            .await;
             let task = tasks::create_task_as(
                 &pool,
                 workspace.id,
@@ -8785,9 +8923,10 @@ mod cli_tests {
         async fn claim(&self) -> Uuid {
             let owner = Uuid::new_v4();
             assert!(
-                tasks::claim_task_run(&self.pool, self.run, owner)
+                tasks::claim_task_run(&self.pool, self.run, owner, Claimant::UNENFORCED)
                     .await
                     .unwrap()
+                    .claimed()
             );
             owner
         }

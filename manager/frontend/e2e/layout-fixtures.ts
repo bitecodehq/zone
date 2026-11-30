@@ -1,6 +1,10 @@
 import type { Page } from '@playwright/test';
 import type { Overview } from '../src/features/analytics/types';
 import {
+  COMMUNITY_ORGANIZATION_LABELS,
+  COMMUNITY_WORKSPACE_LABELS,
+} from '../src/features/enterprise/fleet/fixtures';
+import {
   COMMUNITY_ORGANIZATION,
   COMMUNITY_WORKSPACE,
 } from '../src/features/enterprise/policy/fixtures';
@@ -15,6 +19,7 @@ import type {
   ReleasesResponse,
   SourceOptions,
 } from '../src/features/releases/types';
+import type { SettingsAccess } from '../src/features/settings/navigation/sections';
 import type { AiSettings, WorkspaceAiSettings } from '../src/features/settings/workspace/types';
 import {
   wireCommits,
@@ -40,6 +45,7 @@ const communityLicense: LicenseResponse = {
   status: LicenseStatus.Community,
   license: null,
   seats: { used: 1, licensed: null, over: false },
+  members: { active: 1, cap: 3, over: false },
   unverified: null,
   renewal: null,
 };
@@ -82,6 +88,10 @@ const ORGANIZATION_AGENT_POLICY = /^\/api\/organizations\/[^/]+\/agent-policy$/;
 
 const WORKSPACE_AGENT_POLICY = /^\/api\/organizations\/[^/]+\/workspaces\/[^/]+\/agent-policy$/;
 
+const ORGANIZATION_RUNNER_LABELS = /^\/api\/organizations\/[^/]+\/runner-labels$/;
+
+const WORKSPACE_RUNNER_LABELS = /^\/api\/organizations\/[^/]+\/workspaces\/[^/]+\/runner-labels$/;
+
 export function workspaceAiSettingsResponse(
   settings: AiSettings = mockAiSettings
 ): WorkspaceAiSettings {
@@ -101,12 +111,24 @@ export function aiSettingsResponse(
   return workspaceAiSettingsPath.test(path) ? workspaceAiSettingsResponse(settings) : settings;
 }
 
+const adminRole = 'admin';
+
+export const adminSettingsAccess: SettingsAccess = {
+  organization: true,
+  organizationRole: adminRole,
+  workspace: true,
+  workspaceRole: adminRole,
+  installsModels: true,
+  readsSources: true,
+  administersServer: mockAdminUser.is_admin,
+};
+
 const mockMembers = [
   {
     user_id: mockAdminUser.id,
     email: 'admin@example.com',
     display_name: 'Admin User',
-    role: 'admin',
+    role: adminRole,
   },
   {
     user_id: 'user-2',
@@ -1250,6 +1272,8 @@ export async function setupCommonRoutes(page: Page, populated = false): Promise<
     else if (path.endsWith('/device-policy')) body = { mode: 'open' };
     else if (ORGANIZATION_AGENT_POLICY.test(path)) body = COMMUNITY_ORGANIZATION;
     else if (WORKSPACE_AGENT_POLICY.test(path)) body = COMMUNITY_WORKSPACE;
+    else if (ORGANIZATION_RUNNER_LABELS.test(path)) body = COMMUNITY_ORGANIZATION_LABELS;
+    else if (WORKSPACE_RUNNER_LABELS.test(path)) body = COMMUNITY_WORKSPACE_LABELS;
     else if (/\/settings\/ai(?:\/effective)?$/.test(path)) body = aiSettingsResponse(path);
     else if (path === '/api/organizations') body = { organizations: [mockOrganization] };
     else if (/\/organizations\/[^/]+\/workspaces$/.test(path))

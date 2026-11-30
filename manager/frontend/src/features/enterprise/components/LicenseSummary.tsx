@@ -1,4 +1,5 @@
 import { Button } from '@zone/ui';
+import { memberText } from '../members';
 import {
   editionLabel,
   expiryLabel,
@@ -10,6 +11,7 @@ import {
   unverifiedReason,
 } from '../status';
 import type { LicenseResponse } from '../types';
+import { LicenseId } from './LicenseId';
 import { LicenseRenewal } from './LicenseRenewal';
 import { ToneBadge } from './ToneBadge';
 
@@ -20,7 +22,8 @@ interface LicenseSummaryProps {
 }
 
 export function LicenseSummary({ response, changing, onRemove }: LicenseSummaryProps) {
-  const { edition, status, license, seats, unverified, renewal } = response;
+  const { edition, status, license, seats, members, unverified, renewal } = response;
+  const membership = memberText(members);
 
   return (
     <div className="settings-card license-summary">
@@ -53,16 +56,25 @@ export function LicenseSummary({ response, changing, onRemove }: LicenseSummaryP
         </p>
       )}
       <dl className="license-details">
+        {license && <LicenseId id={license.id} status={status} />}
         {license && (
           <div className="license-detail">
             <dt>Customer</dt>
             <dd>{license.customer}</dd>
           </div>
         )}
-        <div className="license-detail">
-          <dt>Seats</dt>
-          <dd>{seatText(seats)}</dd>
-        </div>
+        {membership && (
+          <div className="license-detail">
+            <dt>Members</dt>
+            <dd>{membership}</dd>
+          </div>
+        )}
+        {(license || !membership) && (
+          <div className="license-detail">
+            <dt>Seats</dt>
+            <dd>{seatText(seats)}</dd>
+          </div>
+        )}
         {license && (
           <>
             <div className="license-detail">

@@ -6,18 +6,26 @@
 #![allow(dead_code)]
 
 pub mod audit;
+pub mod blackhole;
+pub mod chat_socket;
 pub mod comfy;
 pub mod context;
 pub mod database;
 pub mod eventually;
+pub mod fleet;
 pub mod github_app;
 pub mod identity_provider;
 pub mod logs;
 pub mod mail;
 pub mod mcp;
 pub mod policy;
+pub mod replica;
+pub mod scim;
+pub mod seat;
+pub mod spend;
 pub mod sso;
 pub mod stand_in;
+pub mod stub_litellm;
 pub mod transcript;
 
 pub use database::Database;
@@ -39,6 +47,7 @@ use zone_context::embeddings::EmbeddingService;
 
 use zone_server::config::AgentConfig;
 use zone_server::config::Config;
+use zone_server::config::DEFAULT_SSO_REQUESTS_PER_MINUTE;
 use zone_server::routes::create_router;
 use zone_server::services::mail::AccountMail;
 use zone_server::state::AppState;
@@ -63,6 +72,16 @@ pub fn init_tracing() {
 /// A loopback port nothing listens on, where a test's agent logins read usage unless the test
 /// mocks it, so no test reaches a real agent's API.
 pub const UNREACHABLE_USAGE: &str = "http://127.0.0.1:1";
+
+/// A loopback port nothing listens on, the instance's LiteLLM unless `LITELLM_HOST` names one,
+/// so no test registers spend keys with a LiteLLM running on this machine.
+pub const UNREACHABLE_LITELLM: &str = "http://127.0.0.1:9";
+
+/// Short, so a test that holds every SAML response check isn't kept waiting for the refusal.
+pub const SAML_PERMIT_WAIT: Duration = Duration::from_millis(50);
+
+/// Short, so a test that holds the seat lock isn't kept waiting for the busy answer.
+pub const ADMISSION_WAIT: Duration = Duration::from_millis(100);
 
 /// Agent settings whose usage reads go to [`UNREACHABLE_USAGE`].
 pub fn agents() -> AgentConfig {
@@ -90,7 +109,7 @@ pub fn test_config() -> Config {
         model_backend: Default::default(),
         agents: agents(),
         litellm_host: std::env::var("LITELLM_HOST")
-            .unwrap_or_else(|_| "http://localhost:4000".to_string()),
+            .unwrap_or_else(|_| UNREACHABLE_LITELLM.to_string()),
         litellm_key: std::env::var("LITELLM_KEY").unwrap_or_else(|_| "test-key".to_string()),
         ollama_host: std::env::var("OLLAMA_HOST")
             .unwrap_or_else(|_| "http://localhost:11434".to_string()),
@@ -109,6 +128,7 @@ pub fn test_config() -> Config {
         source_index: Default::default(),
         evaluation: Default::default(),
         license_renewal: Default::default(),
+        shutdown: Default::default(),
         monitoring: Default::default(),
         chat: Default::default(),
         train_upload_limit_mb: 512,
@@ -120,6 +140,10 @@ pub fn test_config() -> Config {
         connect_urls: Vec::new(),
         mcp_enabled: true,
         mcp_commands: false,
+        trusted_proxies: Default::default(),
+        sso_requests_per_minute: DEFAULT_SSO_REQUESTS_PER_MINUTE,
+        saml_permit_wait: SAML_PERMIT_WAIT,
+        admission_wait: ADMISSION_WAIT,
     }
 }
 
@@ -579,6 +603,7 @@ pub fn test_config_with_ollama_host(ollama_host: &str) -> Config {
         source_index: Default::default(),
         evaluation: Default::default(),
         license_renewal: Default::default(),
+        shutdown: Default::default(),
         monitoring: Default::default(),
         chat: Default::default(),
         train_upload_limit_mb: 512,
@@ -590,6 +615,10 @@ pub fn test_config_with_ollama_host(ollama_host: &str) -> Config {
         connect_urls: Vec::new(),
         mcp_enabled: true,
         mcp_commands: false,
+        trusted_proxies: Default::default(),
+        sso_requests_per_minute: DEFAULT_SSO_REQUESTS_PER_MINUTE,
+        saml_permit_wait: SAML_PERMIT_WAIT,
+        admission_wait: ADMISSION_WAIT,
     }
 }
 
@@ -643,12 +672,10 @@ pub async fn setup_test_data(pool: &PgPool) -> (uuid::Uuid, uuid::Uuid, uuid::Uu
 /// trigger's role before it claims anything, and a task tool set reaches
 /// workspace tools only for a member.
 pub async fn setup_workspace_member(pool: &PgPool) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid) {
-    use zone_server::db::workspace_members::{WorkspaceRole, add_member};
+    use zone_server::db::workspace_members::WorkspaceRole;
 
     let (organization, workspace, user) = setup_test_data(pool).await;
-    add_member(pool, workspace, user, WorkspaceRole::Member, None)
-        .await
-        .expect("the user joins the workspace it will run tasks in");
+    seat::seat(pool, workspace, user, WorkspaceRole::Member).await;
     (organization, workspace, user)
 }
 

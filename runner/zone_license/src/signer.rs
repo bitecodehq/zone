@@ -2,6 +2,9 @@ use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::Zeroizing;
 use zone_enterprise::{Keyring, Payload, SigningKey};
 
 use crate::private_key::PrivateKey;
@@ -29,6 +32,14 @@ impl Signer {
         self.key.verifying_key().to_bytes()
     }
 
+    pub(crate) fn derive(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut derived = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(None, self.key.as_bytes())
+            .expand(info, &mut *derived)
+            .expect("32 bytes is within HKDF-SHA256's output limit");
+        derived
+    }
+
     pub fn sign(&self, terms: &Terms) -> Result<String, zone_enterprise::Error> {
         let payload = Payload {
             id: terms.id,
@@ -38,6 +49,7 @@ impl Signer {
             expires_at: terms.expires_at,
             key_id: self.key_id.clone(),
             subscription: terms.subscription.clone(),
+            plan: Some(terms.plan),
         };
         payload.validate()?;
         Ok(zone_enterprise::sign(&payload, &self.key))
@@ -72,7 +84,7 @@ impl fmt::Debug for Signer {
 mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
     use uuid::Uuid;
-    use zone_enterprise::TrustedKey;
+    use zone_enterprise::{Plan, TrustedKey};
 
     use super::*;
 
@@ -102,6 +114,7 @@ mod tests {
             issued_at: issued_at(),
             expires_at: issued_at() + TimeDelta::days(365),
             subscription: None,
+            plan: Plan::Enterprise,
         }
     }
 
@@ -126,8 +139,32 @@ mod tests {
         assert_eq!(payload.expires_at, terms.expires_at);
         assert_eq!(payload.key_id, KEY_ID);
         assert_eq!(payload.subscription, None);
+        assert_eq!(payload.plan, Some(Plan::Enterprise));
         assert_eq!(license.key_id(), KEY_ID);
         assert_eq!(license.text(), text);
+    }
+
+    #[test]
+    fn a_signed_license_carries_the_plan() {
+        let signer = signer();
+        for plan in Plan::ALL {
+            let text = signer.sign(&Terms { plan, ..terms() }).unwrap();
+            let license = keyring(KEY_ID, signer.public()).verify(&text).unwrap();
+            assert_eq!(license.payload().plan, Some(plan));
+            assert_eq!(license.plan(), plan);
+        }
+    }
+
+    #[test]
+    fn another_plan_signs_differently() {
+        let team = Terms {
+            plan: Plan::Team,
+            ..terms()
+        };
+        assert_ne!(
+            signer().sign(&terms()).unwrap(),
+            signer().sign(&team).unwrap()
+        );
     }
 
     #[test]
@@ -255,6 +292,19 @@ mod tests {
             shown.contains(&STANDARD.encode(signer().public())),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn derivation_is_deterministic_and_bound_to_info_and_seed() {
+        let signer = signer();
+        let derived = signer.derive(b"info");
+        assert_eq!(*derived, *signer.derive(b"info"));
+        assert_ne!(*derived, *signer.derive(b"other"));
+        assert_ne!(
+            *derived,
+            *Signer::new(PrivateKey::new([4; 32]), KEY_ID).derive(b"info")
+        );
+        assert_ne!(*derived, SEED);
     }
 
     #[test]

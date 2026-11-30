@@ -14,6 +14,7 @@ pub mod connect;
 pub mod context;
 pub mod devices;
 pub mod error;
+pub mod fleet;
 pub mod github;
 pub mod health;
 pub mod host_mounts;
@@ -27,8 +28,11 @@ pub mod projects;
 pub mod pull_requests;
 pub mod refresh_query;
 pub mod releases;
+pub mod roles;
+pub mod scim;
 pub mod sessions;
 pub mod sources;
+pub mod spend;
 pub mod sso;
 pub mod sync;
 pub mod tasks;
@@ -90,6 +94,9 @@ pub fn create_router(state: AppState) -> Router {
     let queue_frames = middleware::from_fn_with_state(state.clone(), models::queue_frame_extract);
     // Outermost on the queued routes so a refused caller never takes a permit.
     let installer = middleware::from_extractor_with_state::<ModelInstaller, _>(state.clone());
+    let authorizations_throttle =
+        middleware::from_fn_with_state(state.clone(), sso::throttle::authorizations);
+    let acs_throttle = middleware::from_fn_with_state(state.clone(), sso::throttle::acs);
 
     // Public routes (no auth required)
     // Note: WebSocket routes use in-message auth, not middleware
@@ -107,9 +114,16 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/auth/sso/providers", get(sso::sign_in::providers))
         .route(
             "/api/auth/sso/providers/{provider_id}/authorizations",
-            post(sso::sign_in::authorize),
+            post(sso::sign_in::authorize).layer(authorizations_throttle),
         )
         .route("/api/auth/sso/callbacks", post(sso::sign_in::callback))
+        .route("/api/auth/sso/saml/metadata", get(sso::saml::metadata))
+        .route(
+            "/api/auth/sso/saml/acs",
+            post(sso::saml::acs)
+                .layer(DefaultBodyLimit::max(sso::saml::BODY_LIMIT))
+                .layer(acs_throttle),
+        )
         // Public invitation route (to view invitation details)
         .route("/api/invitations/{token}", get(invitations::get_invitation))
         // Artifact reads (public - a bearer header or an HMAC-signed URL, checked
@@ -149,7 +163,8 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             SETUP_CALLBACK_PATH,
             get(github::callbacks::setup).head(github::callbacks::refuse),
-        );
+        )
+        .nest(scim::BASE_PATH, scim::router(state.clone()));
 
     // Protected routes (auth required)
     let protected_routes = Router::new()
@@ -263,6 +278,15 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/license",
             get(license::get).put(license::set).delete(license::remove),
+        )
+        .route(
+            "/api/fleet-policy",
+            get(fleet::policy::get).patch(fleet::policy::update),
+        )
+        .route("/api/runners", get(fleet::runners::list))
+        .route(
+            "/api/runners/{runner_id}",
+            patch(fleet::runners::update).delete(fleet::runners::remove),
         )
         .route("/api/sso", get(sso::settings::get))
         .route("/api/sso/providers", post(sso::providers::create))
@@ -582,6 +606,58 @@ pub fn create_router(state: AppState) -> Router {
             get(policy::workspace::get).patch(policy::workspace::update),
         )
         .route(
+            "/api/organizations/{org_id}/runner-labels",
+            get(fleet::labels::organization).patch(fleet::labels::update_organization),
+        )
+        .route(
+            "/api/organizations/{org_id}/workspaces/{ws_id}/runner-labels",
+            get(fleet::labels::workspace).patch(fleet::labels::update_workspace),
+        )
+        .route(
+            "/api/organizations/{org_id}/roles",
+            get(roles::list).post(roles::create),
+        )
+        .route(
+            "/api/organizations/{org_id}/roles/{role_id}",
+            patch(roles::update).delete(roles::delete),
+        )
+        .route(
+            "/api/organizations/{org_id}/scim",
+            get(scim::console::settings::get),
+        )
+        .route(
+            "/api/organizations/{org_id}/scim/tokens",
+            post(scim::console::tokens::create),
+        )
+        .route(
+            "/api/organizations/{org_id}/scim/tokens/{token_id}",
+            delete(scim::console::tokens::revoke),
+        )
+        .route(
+            "/api/organizations/{org_id}/scim/tokens/{token_id}/rotations",
+            post(scim::console::tokens::rotate),
+        )
+        .route(
+            "/api/organizations/{org_id}/scim/groups/{group_id}/mapping",
+            put(scim::console::mappings::put).delete(scim::console::mappings::delete),
+        )
+        .route(
+            "/api/organizations/{org_id}/spend-reports",
+            get(spend::reports::get),
+        )
+        .route(
+            "/api/organizations/{org_id}/spend-exports",
+            get(spend::exports::get),
+        )
+        .route(
+            "/api/organizations/{org_id}/budgets",
+            get(spend::budgets::list).post(spend::budgets::create),
+        )
+        .route(
+            "/api/organizations/{org_id}/budgets/{budget_id}",
+            patch(spend::budgets::update).delete(spend::budgets::delete),
+        )
+        .route(
             "/api/organizations/{org_id}/mcp-servers",
             get(mcp_servers::list).post(mcp_servers::create),
         )
@@ -674,6 +750,7 @@ pub fn create_router(state: AppState) -> Router {
     // cannot 401 Prometheus and flip `up{job="manager"}` to 0.
     Router::new()
         .route("/health", get(health::health_check))
+        .route("/health/ready", get(health::readiness))
         .route(
             "/metrics",
             get(crate::metrics::scrape).head(crate::metrics::scrape),

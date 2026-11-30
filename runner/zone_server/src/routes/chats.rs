@@ -6,6 +6,7 @@ mod snippet;
 pub(super) mod subagents;
 pub(super) mod tasks;
 pub(super) mod token_usage;
+pub(super) mod unleased;
 
 use axum::{
     Json,
@@ -272,7 +273,7 @@ async fn chat_with_messages(
     chat: chats::ChatRow,
 ) -> ChatWithMessagesResponse {
     let route = match chat.workspace_id {
-        Some(_) => Some(Route::for_chat(state, &chat).await),
+        Some(_) => Some(Route::preview_chat(state, &chat).await),
         None => None,
     };
     chat_on_route(state, auth, chat, route).await
@@ -621,7 +622,7 @@ pub async fn create(
         Ok(choice) => choice,
         Err(refusal) => return provider::refused(refusal),
     };
-    let route = Route::for_workspace(&state, req.workspace_id).await;
+    let route = Route::preview_workspace(&state, req.workspace_id).await;
     if let Some(refusal) =
         workspace_refusal(&state, &route, &req.model_name, choice.is_some(), asked).await
     {
@@ -834,7 +835,7 @@ async fn model_refusal(
             );
         }
     };
-    let route = Route::for_workspace(state, workspace).await;
+    let route = Route::preview_workspace(state, workspace).await;
     let asked = Asked {
         workspace,
         actor,
@@ -1059,7 +1060,7 @@ pub async fn create_message(
     .await
     {
         Ok(session) => session,
-        Err(error) => return ServerError::Conflict(error.to_string()).into_response(),
+        Err(error) => return unleased::response(error),
     };
     let result = session
         .store
@@ -1122,14 +1123,14 @@ pub async fn delete_message(
     .await
     {
         Ok(session) => session,
-        Err(error) => return ServerError::Conflict(error.to_string()).into_response(),
+        Err(error) => return unleased::response(error),
     };
     let result = session
         .store
         .delete_message(&session.lease, message_id)
         .await;
     if let Ok(Some(subagents)) = &result {
-        crate::ws::chat::announce_removed_subagents(chat_id, subagents.clone()).await;
+        crate::ws::chat::announce_removed_subagents(&state, chat_id, subagents.clone()).await;
     }
     if let Err(error) = session.close().await {
         return ServerError::Conflict(error.to_string()).into_response();
@@ -1515,7 +1516,7 @@ pub async fn context(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    let route = Route::for_chat(&state, &chat).await;
+    let route = Route::for_turn(&state, &chat, actor).await;
     let chat = route.apply(chat);
     let driver = route
         .agent(state.config())

@@ -139,15 +139,12 @@ pub struct WorkspaceScope {
 }
 
 /// Whether `actor` may act on the workspace as a task initiator: an active
-/// member of at least member standing. The tool set a run is built with
-/// keys on this, and so does everything the prompt offers only because that
-/// tool set has it.
+/// member holding `workspace:write`. The tool set a run is built with keys on
+/// this, and so does everything the prompt offers only because that tool set
+/// has it.
 pub(crate) async fn task_writer(state: &AppState, workspace: Uuid, actor: Uuid) -> bool {
-    match workspace_members::get_member(state.db(), workspace, actor).await {
-        Ok(Some(member)) => {
-            member.is_active && member.role >= workspace_members::WorkspaceRole::Member
-        }
-        Ok(None) => false,
+    match workspace_members::can_write(state.db(), workspace, actor).await {
+        Ok(permitted) => permitted,
         Err(error) => {
             tracing::warn!(%error, "Could not authorize task actor");
             false
@@ -496,6 +493,19 @@ impl ChatTools {
         self.scope
             .as_ref()
             .map_or(Origin::Member, |scope| scope.origin)
+    }
+
+    /// Whether whoever these tools act for may still write to their
+    /// workspace. Only the database saying no withdraws them; a recheck that
+    /// fails to reach it does not.
+    pub(crate) async fn permitted(&self) -> bool {
+        let Some(scope) = &self.scope else {
+            return true;
+        };
+        !matches!(
+            workspace_members::can_write(scope.state.db(), scope.workspace_id, scope.user_id).await,
+            Ok(false)
+        )
     }
 
     /// No tools at all, for a chat that answers from the server's own context.
@@ -2258,6 +2268,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_writer_is_whoever_their_custom_role_lets_write() {
+        use crate::auth::Permission;
+        use crate::db::testing::Tenant;
+
+        let tenant = Tenant::new().await;
+        let writer = tenant.workspace_holder(&[Permission::WorkspaceWrite]).await;
+        let reader = tenant.workspace_holder(&[]).await;
+        let state =
+            crate::state::AppState::new(crate::state::test_config(), tenant.pool.clone(), None);
+
+        let writes = super::task_writer(&state, tenant.workspace, writer).await;
+        let reads = super::task_writer(&state, tenant.workspace, reader).await;
+        tenant.cleanup().await;
+
+        assert!(
+            writes,
+            "a viewer holding workspace:write cannot act on tasks"
+        );
+        assert!(!reads, "a viewer holding only workspace:read acts on tasks");
+    }
+
+    #[tokio::test]
     async fn a_tool_left_out_is_neither_listed_nor_offered_nor_run() {
         let question = super::super::question::ASK_USER;
         let tools = ChatTools::for_task(
@@ -3256,15 +3288,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Member,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let state = AppState::new(test_config(), pool.clone(), None);
         state.disable_mcp();
 
@@ -3820,15 +3850,13 @@ mod tests {
         )
         .await
         .unwrap();
-        workspace_members::add_member(
+        crate::db::testing::seat(
             &pool,
             workspace.id,
             user.id,
             workspace_members::WorkspaceRole::Viewer,
-            None,
         )
-        .await
-        .unwrap();
+        .await;
         let chat: Uuid = sqlx::query_scalar("INSERT INTO chats (workspace_id, title, model_name) VALUES ($1, 'Scope tests', 'test') RETURNING id").bind(workspace.id).fetch_one(&pool).await.unwrap();
         let state = AppState::new(test_config(), pool.clone(), None);
         state.disable_mcp();

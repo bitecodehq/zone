@@ -27,6 +27,7 @@ use zone_core::llm::LlmClient;
 use zone_server::agent::{
     AgentEvent, AgentRun, ApprovalPolicy, ChatTools, LoopBudget, Spend, WorkspaceScope, run, wait,
 };
+use zone_server::db::fleet::claimant::Claimant;
 use zone_server::db::tasks;
 use zone_server::state::AppState;
 
@@ -438,9 +439,10 @@ async fn leased_run(pool: &PgPool) -> Leased {
     let prepared = prepared_run(pool, "Waits on something").await;
     let owner = Uuid::new_v4();
     assert!(
-        tasks::claim_task_run(pool, prepared.run, owner)
+        tasks::claim_task_run(pool, prepared.run, owner, Claimant::UNENFORCED)
             .await
-            .expect("the claim is writable"),
+            .expect("the claim is writable")
+            .claimed(),
         "a fresh run is claimable"
     );
     Leased {
@@ -1623,15 +1625,13 @@ async fn waiting_on_a_task_run_is_refused_on_the_task_surface_and_scoped_to_one_
     // The same person, a member of both workspaces, and a run that belongs to
     // the other one.
     let (_organization, elsewhere, stranger) = common::setup_workspace_member(&pool).await;
-    zone_server::db::workspace_members::add_member(
+    common::seat::seat(
         &pool,
         elsewhere,
         leased.user,
         zone_server::db::workspace_members::WorkspaceRole::Member,
-        None,
     )
-    .await
-    .expect("the caller joins the other workspace too");
+    .await;
     let foreign = prepared_run_in(&pool, elsewhere, stranger, "In another workspace").await;
     let refused = chat
         .execute(wait::WAIT_FOR, &waiting_on_run(foreign.run))

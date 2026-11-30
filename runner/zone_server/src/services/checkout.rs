@@ -1196,6 +1196,7 @@ pub(crate) mod hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::fleet::claimant::Claimant;
 
     fn url(source: &str) -> RepositoryUrl {
         RepositoryUrl::parse(source).unwrap()
@@ -1460,9 +1461,10 @@ mod tests {
             .unwrap();
         let owner = Uuid::new_v4();
         assert!(
-            crate::db::tasks::claim_task_run(pool, run.id, owner)
+            crate::db::tasks::claim_task_run(pool, run.id, owner, Claimant::UNENFORCED)
                 .await
                 .unwrap()
+                .claimed()
         );
         let mut checkout = Checkout::create(root, run.id, owner).unwrap();
         checkout.worktree = Some(worktree::add(base, checkout.path(), "origin/HEAD").unwrap());
@@ -1929,9 +1931,10 @@ mod tests {
                 .unwrap();
             let owner = Uuid::new_v4();
             assert!(
-                crate::db::tasks::claim_task_run(&pool, run.id, owner)
+                crate::db::tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
                     .await
                     .unwrap()
+                    .claimed()
             );
             let checkout = Checkout::create(&root, run.id, owner).unwrap();
             std::fs::write(checkout.scratch().path().join("left"), "x").unwrap();
@@ -2024,9 +2027,10 @@ mod tests {
             .unwrap();
         let owner = Uuid::new_v4();
         assert!(
-            crate::db::tasks::claim_task_run(&pool, run.id, owner)
+            crate::db::tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
                 .await
                 .unwrap()
+                .claimed()
         );
         let checkout = Checkout::create(&Checkout::root(&pool), run.id, owner).unwrap();
         let path = checkout.path().to_path_buf();
@@ -2152,9 +2156,10 @@ mod tests {
                 .unwrap();
             let owner = Uuid::new_v4();
             assert!(
-                crate::db::tasks::claim_task_run(&pool, run.id, owner)
+                crate::db::tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
                     .await
                     .unwrap()
+                    .claimed()
             );
             let mut checkout = Checkout::create(&root, run.id, owner).unwrap();
             checkout.worktree = Some(worktree::add(&base, checkout.path(), "origin/HEAD").unwrap());
@@ -2259,9 +2264,10 @@ mod tests {
             .unwrap();
         let owner = Uuid::new_v4();
         assert!(
-            crate::db::tasks::claim_task_run(&pool, run.id, owner)
+            crate::db::tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
                 .await
                 .unwrap()
+                .claimed()
         );
         let (_holder, root) = private_root();
         let base = base_clone(&root);
@@ -2298,9 +2304,15 @@ mod tests {
             .unwrap();
         let second_owner = Uuid::new_v4();
         assert!(
-            crate::db::tasks::claim_task_run(&pool, unrecorded.id, second_owner)
-                .await
-                .unwrap()
+            crate::db::tasks::claim_task_run(
+                &pool,
+                unrecorded.id,
+                second_owner,
+                Claimant::UNENFORCED
+            )
+            .await
+            .unwrap()
+            .claimed()
         );
         let mut second = Checkout::create(&root, unrecorded.id, second_owner).unwrap();
         second.worktree = Some(worktree::add(&base, second.path(), "origin/HEAD").unwrap());
@@ -2357,19 +2369,7 @@ mod tests {
             PgPool::connect(&std::env::var("TEST_DATABASE_URL").expect("isolated test database"))
                 .await
                 .unwrap();
-        // Database identifiers contain only this prefix and UUID hexadecimal.
-        let database = format!("checkout_{}", Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-            .execute(&pool)
-            .await
-            .unwrap();
-        let other = PgPool::connect_with((*pool.connect_options()).clone().database(&database))
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE task_runs(id uuid PRIMARY KEY, status text NOT NULL)")
-            .execute(&other)
-            .await
-            .unwrap();
+        let other = crate::db::testing::Database::create("checkout").await;
         let organization = Uuid::new_v4();
         let workspace = Uuid::new_v4();
         sqlx::query("INSERT INTO organizations(id,name,slug) VALUES($1,'Checkout database isolation',$1::text)").bind(organization).execute(&pool).await.unwrap();
@@ -2389,7 +2389,12 @@ mod tests {
         .unwrap();
         let run = tasks::create_task_run(&pool, task.id).await.unwrap();
         let owner = Uuid::new_v4();
-        assert!(tasks::claim_task_run(&pool, run.id, owner).await.unwrap());
+        assert!(
+            tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
+                .await
+                .unwrap()
+                .claimed()
+        );
         let key = std::sync::Arc::new(abnegate_secret::MasterKey::generate().unwrap());
         let checkout = Checkout::prepare(
             &pool,
@@ -2405,7 +2410,7 @@ mod tests {
         .await
         .unwrap();
         std::fs::write(checkout.path().join("keep.txt"), "Live private content").unwrap();
-        let removed = Checkout::recover(&other).await.unwrap();
+        let removed = Checkout::recover(&other.pool).await.unwrap();
         let preserved = checkout.path().join("keep.txt").exists();
         drop(checkout);
         sqlx::query("DELETE FROM organizations WHERE id=$1")
@@ -2413,11 +2418,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        other.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-            .execute(&pool)
-            .await
-            .unwrap();
+        other.remove().await;
         assert!(
             preserved,
             "another database recovery deleted this database's live checkout"

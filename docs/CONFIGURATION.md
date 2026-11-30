@@ -49,7 +49,12 @@ For production, regenerate secrets for security.
     `/api/webhooks/sync/…`, which GitHub itself has to reach;
   - the links in sign-up verification and password reset mail;
   - the single sign-on redirect URI, `{APP_BASE_URL}/sso/callback`, which
-    you register with each identity provider. See [SSO.md](SSO.md#the-redirect-uri).
+    you register with each OIDC identity provider. See [SSO.md](SSO.md#the-redirect-uri).
+  - the SAML service provider URLs, which you register with each SAML
+    identity provider: the entity ID and metadata URL,
+    `{APP_BASE_URL}/api/auth/sso/saml/metadata`, and the Assertion Consumer
+    Service URL, `{APP_BASE_URL}/api/auth/sso/saml/acs`. See
+    [SSO.md](SSO.md#the-saml-service-provider-urls).
 - **Why http in compose**: Traefik answers `http` on that host with no
   certificate, and upgrades it itself when `SECURITY_HTTP_REDIRECT=true`;
   `https` works only once a certificate is in place. Set
@@ -61,8 +66,9 @@ For production, regenerate secrets for security.
   to sign in again, so name the origin you actually use. GitHub keeps the
   addresses an App was registered with: after changing `APP_BASE_URL`, correct
   them in the App's settings on GitHub, or delete the App and connect again.
-  The same goes for single sign-on: update the redirect URI at every
-  identity provider, or their sign-ins fail.
+  The same goes for single sign-on: update the redirect URI at every OIDC
+  identity provider, and the entity ID and Assertion Consumer Service URL at
+  every SAML identity provider, or their sign-ins fail.
 
 ---
 
@@ -98,6 +104,68 @@ For production, regenerate secrets for security.
 - **Security**: **Insecure default** - change for production!
 - **Generate**: `openssl rand -base64 32`
 - **Usage**: Required if using VPN profile (web search)
+
+### `ZONE_TRUSTED_PROXIES`
+- **Default**: unset, which trusts loopback only: `127.0.0.0/8` and `::1`.
+  The compose file sets `172.31.0.250`, the address it pins Traefik to on
+  `zone_edge`. The dev overlay adds the dev console's Vite proxy, pinned to
+  `172.31.0.251` on `zone_edge` and `172.30.0.251` on `zone_internal`, which
+  sets `X-Forwarded-For` to the browser's address instead of appending to
+  whatever the browser sent. Both
+  trust single addresses rather than the networks, because every published
+  port, such as the dev overlay's `8000` and `3001` or the VPN overlay's
+  `127.0.0.1:8000`, reaches the manager from the network's gateway, and
+  trusting it would let anyone who can reach that port name any address. A
+  value in `.env` replaces either one. The `zone-apps` Helm chart leaves it
+  unset unless you set `server.trustedProxies`, and warns after an install
+  that leaves it empty. Its high-availability profile refuses to render
+  without it: to trust loopback only there, set `127.0.0.1/32,::1/128`. It
+  also refuses a network wider than one host unless a network policy keeps
+  every pod but the ingress controller off the server. See
+  [HA.md](HA.md#isolating-the-server).
+- **Description**: The reverse proxies whose `X-Forwarded-For` header Zone
+  believes, as a comma-separated list of IP addresses and networks. Zone uses
+  the client address it resolves for the single sign-on rate limit and for
+  the address it records on sessions and devices. When the TCP peer is a
+  listed proxy, Zone reads `X-Forwarded-For` from the right, skips every
+  listed hop, and takes the first one that isn't listed. When the peer isn't
+  listed, Zone ignores the header and uses the peer. It never reads
+  `X-Real-IP`. An entry may carry a port, as Azure Application Gateway and
+  IIS ARR send it (`198.51.100.7:4711`, `[2001:db8::1]:443`); Zone drops the
+  port.
+- **Example**: `172.31.0.250`, Traefik in the compose stack, or your ingress
+  controller's pod CIDR, such as `10.244.0.0/16`. List every proxy between
+  the internet and Zone that appends to `X-Forwarded-For`.
+- **Note**: Set it to your proxies' own addresses, such as your ingress
+  controller's pod CIDR, never a range your clients use. Zone skips every
+  hop in a trusted range as if it were a proxy, so a client whose own
+  address is in one, say `10.5.5.5` inside a trusted `10.0.0.0/8`, can put
+  any address to the left of its own in `X-Forwarded-For` and be counted
+  under that address instead. Only loopback is trusted by default, so a peer
+  on your LAN, such as `192.168.1.5`, is the client, whatever it forwards.
+  An empty value trusts nothing, not even loopback. An entry that isn't an
+  IP address or network stops the server at startup with an error naming
+  it. Behind a proxy that isn't listed, every client shares the proxy's
+  address and so its single sign-on limit. See
+  [SSO.md](SSO.md#rate-limits-and-client-addresses).
+
+### `ZONE_SSO_REQUESTS_PER_MINUTE`
+- **Default**: `120`
+- **Description**: How many single sign-on starts and SAML responses one
+  client address may send in a minute, counted together. Over the limit, a
+  start gets `429` with `Retry-After` and the code `sso_rate_limited`, and a
+  SAML post is sent back to the console with that code. IPv6 clients are
+  counted by their /64 network. The first refusal of an address in each
+  minute is logged as a warning, the rest at debug.
+- **Note**: With `REDIS_URL` set, every replica counts into Valkey, so the
+  limit holds across all of them. Without it, or while Valkey is down or
+  doesn't answer within 500 milliseconds, each server process counts on its
+  own: with three replicas behind a load balancer, one address can then make
+  up to three times as many requests. The first-refusal warning is logged by
+  each replica. It must be a whole number of at least 1; `0` or anything
+  else stops the server at startup. See
+  [SSO.md](SSO.md#rate-limits-and-client-addresses) and
+  [HA.md](HA.md#shared-limits).
 
 ---
 
@@ -884,9 +952,13 @@ is signed in, the panel lists each account with its plan, its state, and
 meters for its five-hour and weekly windows saying when each resets, and
 offers **Add another Claude account** or **Add another ChatGPT account** to
 sign in one more. While the panel is open and no sign-in is in progress, it
-reads the accounts' usage again every minute. Only organization admins and
-owners can sign in or out. Other members see the status, with "Ask an
-organization admin to sign in" while the agent is not signed in.
+reads the accounts' usage again every minute. Signing in or out needs the
+`agent_logins:update` permission, which organization owners and admins hold
+and a custom role can carry. A sign-in started by someone who loses it before
+the sign-in finishes is refused with "This sign-in needs the
+agent_logins:update permission, and whoever started it no longer holds it.
+Start again." Other members see the status, with "Ask an organization admin
+to sign in" while the agent is not signed in.
 
 **How sign-ins are told apart.** Each sign-in is one row, keyed by the account
 it signed in to, and signing in to an account the organization already holds
@@ -1101,13 +1173,13 @@ The panel uses these routes, where `{agent}` is `claude` or `codex`:
 |-------|-----|------|
 | `GET /api/organizations/{org_id}/agents` | Any member | Both agents' status and models. Each status's `logins` lists every sign-in of the agent, oldest first, with its `id`, `label`, `plan`, `state`, `expires_at`, `exhausted_until` (set even when no usage was ever read), `last_used_at` and `usage` (its `windows`, `headroom` and `fetched_at`), read again first when older than `ZONE_AGENT_USAGE_TTL_SECONDS`; the agent's own `state` and `label` are its best sign-in's |
 | `GET /api/organizations/{org_id}/agents/{agent}` | Any member | One agent's status, with its `logins` as above. With `?attempt={attempt}`, a Claude status's `error` says why that sign-in failed, to the admin who started it |
-| `POST /api/organizations/{org_id}/agents/{agent}/login` | Admins and owners | Start a sign-in; `{"scope":"full"}` asks claude for full access, and `{"flow":"paste"}` asks for a code to paste even with a callback. A claude answer's `flow` says how its code comes back, `loopback` or `paste`, and its `attempt` names the sign-in. The callback is used only when the request's `Origin` is a localhost address `ZONE_CONSOLE_ORIGINS` lists; `{"flow":"loopback"}` from anywhere else is refused |
+| `POST /api/organizations/{org_id}/agents/{agent}/login` | Holders of `agent_logins:update` | Start a sign-in; `{"scope":"full"}` asks claude for full access, and `{"flow":"paste"}` asks for a code to paste even with a callback. A claude answer's `flow` says how its code comes back, `loopback` or `paste`, and its `attempt` names the sign-in. The callback is used only when the request's `Origin` is a localhost address `ZONE_CONSOLE_ORIGINS` lists; `{"flow":"loopback"}` from anywhere else is refused |
 | `POST /api/organizations/{org_id}/agents/claude/login/code` | The admin who started | Finish a Claude sign-in with `{"code":"..."}`; a code that fails carries a `kind`, `invalid_code` (paste again) or `start_again` |
 | `POST /api/organizations/{org_id}/agents/claude/login/receipt` | The admin who started, in the session that started it | Finish a Claude sign-in claude.com sent back to the callback, with `{"receipt":"..."}` from the fragment of the address the callback sent the browser to. Anyone else's spends the receipt and discards the code |
 | `DELETE /api/organizations/{org_id}/agents/claude/login/attempt` | Any member, for their own | End the caller's Claude sign-in, wherever its code is |
-| `DELETE /api/organizations/{org_id}/agents/codex/login/attempt` | Admins and owners | Stop the organization's codex sign-in in progress, keeping every login it already holds. This used to answer `400` |
-| `DELETE /api/organizations/{org_id}/agents/{agent}/logins/{login_id}` | Admins and owners | Sign out of that one account, leaving the agent's others signed in. `204`, or `404` "The organization holds no such sign-in" |
-| `DELETE /api/organizations/{org_id}/agents/{agent}/login` | Admins and owners | Sign out of every account of the agent |
+| `DELETE /api/organizations/{org_id}/agents/codex/login/attempt` | Holders of `agent_logins:update` | Stop the organization's codex sign-in in progress, keeping every login it already holds. This used to answer `400` |
+| `DELETE /api/organizations/{org_id}/agents/{agent}/logins/{login_id}` | Holders of `agent_logins:update` | Sign out of that one account, leaving the agent's others signed in. `204`, or `404` "The organization holds no such sign-in" |
+| `DELETE /api/organizations/{org_id}/agents/{agent}/login` | Holders of `agent_logins:update` | Sign out of every account of the agent |
 
 The callback, `GET /callback`, is served by the callback listener on the port
 `ZONE_AGENT_CALLBACK` names, not by the API. It answers an approved sign-in
@@ -2261,11 +2333,11 @@ The Helm chart passes each value under `server.env` to zone-server as written, s
 
 ### Organization-managed servers
 
-Organization admins and owners add, edit, reconnect and delete servers in **Settings → Organization → MCP servers**; members see the list read-only. A server is `stdio`, a `command` with `arguments` that needs `ZONE_MCP_COMMANDS`, or `http`, streamable HTTP at a `url`, which needs no flag. `sse` is refused; use streamable HTTP. A name is at most 32 letters, digits, `-` and `_`, with no `__` and no trailing `_`. 32 is the half of a 64-character tool name that abnegate-agent keeps for the server in `server__tool`: it cuts a longer server name, so two servers sharing their first 32 characters would offer their tools under one prefix. It must be unique in the organization and must not match an instance server: a clash returns 409. `tools` limits which of the server's tools are offered; `null` offers them all.
+Holders of `mcp_servers:update`, which organization admins and owners hold and a custom role can include (see [ROLES.md](ROLES.md)), add, edit, reconnect and delete servers in **Settings → Organization → MCP servers**; other members see the list read-only. A server is `stdio`, a `command` with `arguments` that needs `ZONE_MCP_COMMANDS`, or `http`, streamable HTTP at a `url`, which needs no flag. `sse` is refused; use streamable HTTP. A name is at most 32 letters, digits, `-` and `_`, with no `__` and no trailing `_`. 32 is the half of a 64-character tool name that abnegate-agent keeps for the server in `server__tool`: it cuts a longer server name, so two servers sharing their first 32 characters would offer their tools under one prefix. It must be unique in the organization and must not match an instance server: a clash returns 409. `tools` limits which of the server's tools are offered; `null` offers them all.
 
 The API's field names are its own, not the `mcpServers` ones: a server's variables are `environment` and its arguments are `arguments`, where an instance document says `env` and `args`. A create, update or workspace body that names a key the route does not read, `env` and `args` included, is refused with 400 and nothing is stored; `error` is axum's account of the body, which names the key: ``Failed to deserialize the JSON body into the target type: unknown field `env`, …``. Any other body the route cannot read, malformed JSON or a value of the wrong type, is a 400 the same way.
 
-In **Settings → Workspace → MCP servers**, a workspace admin or owner sets each organization server to Inherit, On or Off. A workspace can only turn a server off: On does not enable a server the organization has turned off. `effective` is the outcome: the server is enabled and the workspace has not turned it off. Instance servers can't be overridden per workspace.
+In **Settings → Workspace → MCP servers**, a holder of `workspace_mcp_servers:update` (a workspace admin or owner, or a custom role that includes it) sets each organization server to Inherit, On or Off. A workspace can only turn a server off: On does not enable a server the organization has turned off. `effective` is the outcome: the server is enabled and the workspace has not turned it off. Instance servers can't be overridden per workspace.
 
 Each server shows one status:
 
@@ -2328,14 +2400,14 @@ Rules for every organization server:
 
 | Method | Path | Who |
 |---|---|---|
-| GET | `/api/organizations/{org_id}/mcp-servers` | org member |
-| POST | `/api/organizations/{org_id}/mcp-servers` | org admin/owner |
-| GET | `/api/organizations/{org_id}/mcp-servers/{server_id}` | org member |
-| PUT | `/api/organizations/{org_id}/mcp-servers/{server_id}` | org admin/owner |
-| DELETE | `/api/organizations/{org_id}/mcp-servers/{server_id}` | org admin/owner |
-| POST | `/api/organizations/{org_id}/mcp-servers/{server_id}/connection` | org admin/owner |
-| GET | `/api/organizations/{org_id}/workspaces/{ws_id}/mcp-servers` | workspace member |
-| PUT | `/api/organizations/{org_id}/workspaces/{ws_id}/mcp-servers` | workspace admin/owner |
+| GET | `/api/organizations/{org_id}/mcp-servers` | `organization:read` |
+| POST | `/api/organizations/{org_id}/mcp-servers` | `mcp_servers:update` |
+| GET | `/api/organizations/{org_id}/mcp-servers/{server_id}` | `organization:read` |
+| PUT | `/api/organizations/{org_id}/mcp-servers/{server_id}` | `mcp_servers:update` |
+| DELETE | `/api/organizations/{org_id}/mcp-servers/{server_id}` | `mcp_servers:update` |
+| POST | `/api/organizations/{org_id}/mcp-servers/{server_id}/connection` | `mcp_servers:update` |
+| GET | `/api/organizations/{org_id}/workspaces/{ws_id}/mcp-servers` | `workspace:read` |
+| PUT | `/api/organizations/{org_id}/workspaces/{ws_id}/mcp-servers` | `workspace_mcp_servers:update` |
 
 Every route checks that the caller belongs to the organization before it looks up the server or workspace in its path, so a caller outside the organization gets 404 "Organization not found" whether or not either exists.
 
@@ -2404,7 +2476,7 @@ The console's **Pull Requests** and **Releases** pages read every active GitHub 
 
 ### `ZONE_GITHUB_ADMIN_MERGE`
 - **Default**: `false`
-- **Description**: When branch protection refuses a merge from the Pull Requests page at the moment of merging, try again through the merge mutation an administrator merges with. Only a workspace admin or owner's merge is retried; a member's merge stops at the protection. Works when the source's credential belongs to a repository administrator the protection does not include, or a ruleset bypass actor. It does not bypass a merge GitHub already reports as blocked, behind, conflicted or not yet worked out: that pull request is not ready, and the page refuses it before asking GitHub to merge.
+- **Description**: When branch protection refuses a merge from the Pull Requests page at the moment of merging, try again through the merge mutation an administrator merges with. Only the merge of someone holding the `pull_requests:override` permission in the workspace is retried, which the built-in workspace admin and owner roles hold; anyone else's merge stops at the protection. See [ROLES.md](ROLES.md). Works when the source's credential belongs to a repository administrator the protection does not include, or a ruleset bypass actor. It does not bypass a merge GitHub already reports as blocked, behind, conflicted or not yet worked out: that pull request is not ready, and the page refuses it before asking GitHub to merge.
 
 ---
 
@@ -2558,7 +2630,7 @@ Digests are sent through the [notification](#-notifications) channels — Slack,
 
 ## 🔑 License renewal
 
-On by default. Once a day, the server looks at its Zone Enterprise license, and when the license carries a Polar subscription and expires within 14 days, or has already expired, it posts the license key to the license server and installs the renewed key it gets back. Nothing is sent for a license without a subscription, a license that isn't due yet, or a server with no license. The request carries only the key, as `{"license":"<key>"}` with `User-Agent: Zone`; it goes through the system proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), follows no redirects, and gives up after 30 seconds. The last attempt and its outcome — `renewed`, `current`, `ended`, `refused`, `rejected` or `unreachable` — show under **Settings → This server → License**. Both settings are read at startup, and a blank value counts as unset. See [LICENSING.md](LICENSING.md#automatic-renewal) for the whole flow.
+On by default. Once a day, the server looks at its license, and when the license carries a Polar subscription and expires within 14 days, or has already expired, it posts the license key to the license server and installs the renewed key it gets back. Nothing is sent for a license without a subscription, a license that isn't due yet, or a server with no license. The request carries only the key, as `{"license":"<key>"}` with `User-Agent: Zone`; it goes through the system proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), follows no redirects, and gives up after 30 seconds. The last attempt and its outcome — `renewed`, `current`, `ended`, `refused`, `rejected` or `unreachable` — show under **Settings → This server → License**. Both settings are read at startup, and a blank value counts as unset. See [LICENSING.md](LICENSING.md#automatic-renewal) for the whole flow.
 
 ### `ZONE_LICENSE_RENEWAL`
 - **Default**: `true`
@@ -2567,6 +2639,45 @@ On by default. Once a day, the server looks at its Zone Enterprise license, and 
 ### `ZONE_LICENSE_RENEWAL_URL`
 - **Default**: `https://licenses.bitecode.ltd/licenses/renew`
 - **Description**: Where the license key is posted for renewal. It must be an `http` or `https` URL with no user name or password in it, and it must not name a link-local or cloud metadata address. The key works like a password, so plain `http` is accepted only for a loopback or private network host: `localhost`, `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, the IPv4-mapped IPv6 forms of those addresses, a single-label name such as a compose service (`http://signer:8080/...`), or a name under `.localhost`, `.local`, `.internal` or `.home.arpa`. Any other host needs `https`. A URL that breaks a rule stops the server at startup with a message naming the variable but not the URL. Point it elsewhere only for a license server you were told to use.
+
+---
+
+## 🛑 Shutdown and readiness
+
+The server serves two probes. `GET /health` answers 200 `{"status":"healthy",...}` for as long as the process runs; use it for liveness and startup. `GET /health/ready` answers 200 `{"status":"ready"}` until the server receives SIGTERM (or ctrl-c), and 503 `{"status":"draining"}` from then on; use it for readiness. Readiness looks only at whether the server is draining, never at Postgres or Valkey: a database failover would otherwise mark every replica unready at once and leave the Service with nowhere to send anyone.
+
+On SIGTERM the server:
+
+1. marks itself draining, so readiness fails and chat sockets start no new reply. A message that would start one is refused with an error, and the socket is closed with code 1012 so the console reconnects, to another replica once this one has left the load balancer. Messages already queued behind a running reply stay queued and are dropped when the process exits. It gives up housekeeping leadership, so another replica takes the cluster sweeps, and claims no more reminder firings, auto-project drives or audit deliveries.
+2. keeps serving for `ZONE_SHUTDOWN_DELAY_SECONDS`, while load balancers notice the failed readiness. Chat replies already running carry on.
+3. stops listening, and gives HTTP requests in flight up to `ZONE_SHUTDOWN_GRACE_SECONDS` to finish.
+4. stops every chat reply still running, the way Stop does: the reply so far is saved, and the chat is released at once for another replica instead of after its 30-second lease. Replies are not waited for past the listener, because a coding agent reaches Zone's tools through it. A reminder's reply stopped this way leaves its firing owed, and another replica runs it again.
+5. closes every WebSocket (chat, task run, context and model pull) with code 1012, Service Restart.
+6. finishes its background writes, including giving stopped reminder firings back, then exits.
+
+Both settings are read at startup. A blank value counts as unset, and a value that is not a whole number of seconds stops the server at startup. Leave both at 0 for a single server, which then stops at once, as it always did, apart from steps 4 to 6. Steps 4 to 6 take at most 17 seconds: up to 10 to stop replies, 2 to close sockets and 5 for background writes. On Kubernetes, keep `terminationGracePeriodSeconds` at least delay + grace + 17; the HA profile (`helm/zone-apps/values-ha.yaml`) uses delay 15, grace 30 and a termination grace of 75.
+
+### `ZONE_SHUTDOWN_DELAY_SECONDS`
+- **Default**: `0`
+- **Description**: Seconds the server keeps serving after SIGTERM, with readiness failing, before it stops listening. Set it to at least the readiness probe's `periodSeconds × failureThreshold`, plus the time your ingress takes to drop an endpoint. The HA profile's 15 is its readiness window of 5 × 2 plus the HAProxy Kubernetes Ingress controller's default 5-second sync.
+
+### `ZONE_SHUTDOWN_GRACE_SECONDS`
+- **Default**: `0`
+- **Description**: Seconds HTTP requests in flight get to finish once the server stops listening. Chat replies still running after it are stopped and saved as they stand. At `0`, nothing in flight is waited for.
+
+---
+
+## Runner fleet
+
+Every Zone server process registers as a runner in its server's fleet, on every edition, and heartbeats every 15 seconds. Under a Zone Enterprise license, server admins can cordon or revoke a runner and set a minimum version, and organizations and workspaces can require runner labels for their unattended work. Both settings are read once at startup. See [FLEET.md](FLEET.md) for the whole policy.
+
+### `ZONE_RUNNER_NAME`
+- **Default**: the `HOSTNAME` environment variable, else `/etc/hostname`, else `zone-` followed by 8 random hex digits
+- **Description**: The name this server registers as. A runner's state belongs to its name, so a cordoned or revoked name stays that way when its server restarts. A name must be unique to one live server process: the newest process registered under a name holds it, and while it heartbeats, an older process sharing the name claims no work under an Enterprise license and logs a warning on every heartbeat. A process that started later takes the name over at once, so a restart or rollout hands it over without a gap; a process takes the name over from one that hasn't heartbeated for 60 seconds. Never give a Kubernetes Deployment's replicas one name: for a name that stays the same for each pod across restarts, run a StatefulSet and keep the default, since its pods keep their host names. The `zone-apps` chart's high-availability profile sets it to each pod's name, from `metadata.name`, and the chart refuses a render that sets one name for several replicas. See [FLEET.md](FLEET.md#names-carry-state) and [HA.md](HA.md#runner-fleet). Surrounding spaces are trimmed, and a blank value counts as unset.
+
+### `ZONE_RUNNER_LABELS`
+- **Default**: none
+- **Description**: The labels this runner carries, comma-separated, such as `region=eu,gpu`. Unattended work in a workspace (task runs, reminder turns and auto-project drives) runs only on runners that carry every label its organization and workspace require; chats ignore labels. A label is 1 to 63 characters of lowercase letters, digits and `.`, `_`, `-`, `=` and `/`, starting with a letter or digit. Spaces around an entry are trimmed, blank entries are skipped and repeats collapse. A label that breaks a rule, such as `GPU`, stops the server at startup with a message beginning `Refusing to start: ZONE_RUNNER_LABELS is invalid (fleet_label_invalid).` and naming the label, so a misconfigured server can't boot into the wrong placement. Label names are visible beyond this server's operators: the **Runner placement** card lists every label the fleet's runners carry, with how many carry each, to anyone who may change an organization's or workspace's runner labels, so on a server several organizations share, every organization's label editors see them. Keep anything you wouldn't show every organization out of label names. See [FLEET.md](FLEET.md#who-can-see-and-change-what).
 
 ---
 
@@ -2724,6 +2835,8 @@ Regenerate secrets for production:
 | Task evaluation | No | ✅ Yes (off) |
 | Workspace digests | No | ✅ Yes (off) |
 | License renewal | No | ✅ Yes (on) |
+| Shutdown | No | ✅ Yes (stops at once) |
+| Runner fleet | No | Yes (host name, no labels) |
 
 *Security variables have insecure defaults. Change for production.
 
@@ -2789,6 +2902,8 @@ Need to find a specific config? Quick lookup:
 - **Task evaluation**: ZONE_TASK_EVALUATION, ZONE_TASK_EVALUATION_CATEGORIES, ZONE_TASK_EVALUATION_TOOL_TIMEOUT_SECONDS, ZONE_TASK_EVALUATION_BUDGET_SECONDS
 - **Workspace digests**: ZONE_REPORT_ENABLED, ZONE_REPORT_CADENCE, ZONE_REPORT_HOUR, ZONE_REPORT_WEEKDAY, ZONE_REPORT_DAY_OF_MONTH
 - **License renewal**: ZONE_LICENSE_RENEWAL, ZONE_LICENSE_RENEWAL_URL
+- **Shutdown**: ZONE_SHUTDOWN_DELAY_SECONDS, ZONE_SHUTDOWN_GRACE_SECONDS
+- **Runner fleet**: ZONE_RUNNER_NAME, ZONE_RUNNER_LABELS
 - **Security**: LITELLM_MASTER_KEY, LITELLM_SALT_KEY, SEARXNG_SECRET_KEY
 - **Timezone**: TZ
 - **VPN**: VPN_*, OPENVPN_*

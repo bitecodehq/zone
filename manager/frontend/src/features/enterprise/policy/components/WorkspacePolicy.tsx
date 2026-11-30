@@ -1,13 +1,16 @@
+import { UpgradeNotice } from '../../components/UpgradeNotice';
+import { RunnerPlacementCard } from '../../fleet/components/RunnerPlacementCard';
+import { workspacePlacement } from '../../fleet/placement';
+import { Permission } from '../../roles/schemas';
 import { useUpdateWorkspacePolicy } from '../hooks';
-import { community } from '../license';
+import { UPGRADE_NOTICE } from '../labels';
+import { community, unverified } from '../license';
 import { PolicyScope } from '../source';
 import type { WorkspacePolicyResponse } from '../types';
 import { PolicyEditor } from './PolicyEditor';
 import { PolicyStatus } from './PolicyStatus';
-import { PolicyUpgradeNotice } from './PolicyUpgradeNotice';
 
-export const WORKSPACE_READ_ONLY =
-  "Only workspace admins and organization admins can change this workspace's agent policy.";
+export const WORKSPACE_READ_ONLY = `Changing this workspace's agent policy needs the ${Permission.WorkspacePoliciesUpdate} permission in this workspace.`;
 
 interface WorkspacePolicyProps {
   organizationId: string;
@@ -18,8 +21,8 @@ interface WorkspacePolicyProps {
 export function WorkspacePolicy({ organizationId, workspaceId, policy }: WorkspacePolicyProps) {
   const update = useUpdateWorkspacePolicy(organizationId, workspaceId);
 
-  if (community(policy)) {
-    return <PolicyUpgradeNotice />;
+  if (community(policy) && !unverified(policy)) {
+    return <UpgradeNotice message={UPGRADE_NOTICE} className="policy-notice" />;
   }
 
   return (
@@ -38,6 +41,7 @@ export function WorkspacePolicy({ organizationId, workspaceId, policy }: Workspa
         onSave={(request, onSaved) => update.update(request, onSaved)}
         onReset={update.reset}
       />
+      <RunnerPlacementCard scope={workspacePlacement(organizationId, workspaceId)} />
     </>
   );
 }
