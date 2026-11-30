@@ -968,8 +968,16 @@ async fn a_turn_resumed_after_its_stream_broke_keeps_the_policy_it_started_under
 
     let chat = server.chat(MODEL, json!({})).await;
     server.script.push(broken("Half an answer"));
+    server.script.push(calls(
+        "",
+        vec![tool(
+            "foreign",
+            FETCH_URL,
+            json!({"url": format!("https://{FOREIGN}/")}),
+        )],
+    ));
     server.script.push(answer(ANSWER));
-    let frames = server.turn(chat, NEWS, None).await;
+    let frames = server.turn(chat, "Fetch it.", None).await;
     let ended = frames
         .iter()
         .find(|frame| frame["type"] == MESSAGE_END)
@@ -980,22 +988,22 @@ async fn a_turn_resumed_after_its_stream_broke_keeps_the_policy_it_started_under
     );
 
     let completions = server.completions().await;
-    let [first, resumed] = completions.as_slice() else {
-        panic!("the broken round and the resumed one: {completions:?}");
+    let [_, _, last] = completions.as_slice() else {
+        panic!("the broken round, the resumed fetch and the answer: {completions:?}");
     };
-    for request in [first, resumed] {
-        let offered = advertised(request);
-        for name in [WEB_SEARCH, CREATE_PULL_REQUEST] {
-            assert!(
-                !names(&offered, name),
-                "{name} reaches the network: {offered}"
-            );
-        }
-        assert!(
-            names(&offered, FETCH_URL),
-            "fetch_url holds itself to the domains, so every round keeps it: {offered}"
-        );
-    }
+    let refused = result(last, "foreign");
+    assert!(
+        refused.contains(&Denial::Domain.to_string()),
+        "the resumed round still holds fetch_url to the domains: {refused}"
+    );
+    let audits = denials(server.pool()).await;
+    let [audit] = audits.as_slice() else {
+        panic!("one refusal, one audit: {audits:?}");
+    };
+    assert_eq!(audit.resource_id, Some(chat));
+    let values = audit.new_values.as_ref().expect("the denial's values");
+    assert_eq!(values["code"], Denial::Domain.code());
+    assert_eq!(values["detail"], FOREIGN);
 
     server.cleanup().await;
 }
