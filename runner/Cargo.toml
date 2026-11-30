@@ -4,7 +4,7 @@ members = ["zone_runner", "zone_core", "zone_enterprise", "zone_license", "zone_
 default-members = ["zone_runner", "zone_core", "zone_enterprise", "zone_license", "zone_routing", "zone_server", "zone_cli", "zone_installer", "zone_context"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/bitecodehq/zone"
