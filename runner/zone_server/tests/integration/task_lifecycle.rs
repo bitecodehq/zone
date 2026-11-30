@@ -1,5 +1,6 @@
 use crate::common;
 
+use zone_server::db::fleet::claimant::Claimant;
 use zone_server::db::tasks;
 
 #[tokio::test]
@@ -112,14 +113,13 @@ async fn foreign_actor_cannot_read_task() {
 async fn sweep_preserves_fresh_leases_and_newer_runs() {
     let pool = common::create_test_pool().await;
     let (_, workspace, actor) = common::setup_test_data(&pool).await;
-    sqlx::query(
-        "INSERT INTO workspace_members(workspace_id, user_id, role) VALUES ($1, $2, 'member')",
+    common::seat::seat(
+        &pool,
+        workspace,
+        actor,
+        zone_server::db::workspace_members::WorkspaceRole::Member,
     )
-    .bind(workspace)
-    .bind(actor)
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     let task = tasks::create_task_as(
         &pool,
         workspace,
@@ -140,11 +140,17 @@ async fn sweep_preserves_fresh_leases_and_newer_runs() {
         .unwrap();
     assert_eq!(run.triggered_by, Some(actor));
     let owner = uuid::Uuid::new_v4();
-    assert!(tasks::claim_task_run(&pool, run.id, owner).await.unwrap());
     assert!(
-        !tasks::claim_task_run(&pool, run.id, uuid::Uuid::new_v4())
+        tasks::claim_task_run(&pool, run.id, owner, Claimant::UNENFORCED)
             .await
             .unwrap()
+            .claimed()
+    );
+    assert!(
+        !tasks::claim_task_run(&pool, run.id, uuid::Uuid::new_v4(), Claimant::UNENFORCED)
+            .await
+            .unwrap()
+            .claimed()
     );
     assert!(
         !tasks::heartbeat_task_run(&pool, run.id, uuid::Uuid::new_v4())
@@ -220,14 +226,13 @@ async fn task_routes_reject_foreign_and_readonly_mutations() {
     use zone_server::routes::tasks as routes;
     let pool = common::create_test_pool().await;
     let (_, workspace, actor) = common::setup_test_data(&pool).await;
-    sqlx::query(
-        "INSERT INTO workspace_members(workspace_id, user_id, role) VALUES ($1, $2, 'member')",
+    common::seat::seat(
+        &pool,
+        workspace,
+        actor,
+        zone_server::db::workspace_members::WorkspaceRole::Member,
     )
-    .bind(workspace)
-    .bind(actor)
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     let (_, _, foreign) = common::setup_test_data(&pool).await;
     let task = tasks::create_task(
         &pool,
@@ -362,7 +367,12 @@ async fn stale_owner_cannot_write_progress_logs_or_terminal_state() {
     let run = tasks::create_task_run(&pool, task.id).await.unwrap();
     let first = uuid::Uuid::new_v4();
     let second = uuid::Uuid::new_v4();
-    assert!(tasks::claim_task_run(&pool, run.id, first).await.unwrap());
+    assert!(
+        tasks::claim_task_run(&pool, run.id, first, Claimant::UNENFORCED)
+            .await
+            .unwrap()
+            .claimed()
+    );
     sqlx::query("UPDATE task_runs SET owner=$2 WHERE id=$1")
         .bind(run.id)
         .bind(second)

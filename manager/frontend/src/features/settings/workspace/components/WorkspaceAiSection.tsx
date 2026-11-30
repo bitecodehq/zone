@@ -3,6 +3,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom';
 import { client } from '../../../../api/client';
 import { useWorkspace } from '../../../../shared/context/WorkspaceContext';
+import { useWorkspacePolicy } from '../../../enterprise';
 import { useModels } from '../../../models';
 import {
   AgentSignIn,
@@ -82,6 +83,7 @@ const KEY_SET = 'Set';
 const KEY_NOT_SET = 'Not set';
 const SAVE_LABEL = 'Save';
 const FLASH_DURATION = 3000;
+const READ_ONLY_HINT = "Your role can't change AI settings.";
 
 function isChatField(field: InheritableField): field is ChatField {
   return CHAT_FIELDS.includes(field);
@@ -115,6 +117,7 @@ export default function WorkspaceAiSection({
   const { models: installedModels } = useModels();
   const organizationId = currentOrganization?.id ?? null;
   const workspaceId = currentWorkspace?.id ?? null;
+  const { policy } = useWorkspacePolicy(organizationId, workspaceId);
   const scope = `${organizationId}/${workspaceId}`;
   const currentScope = useRef(scope);
   currentScope.current = scope;
@@ -380,13 +383,18 @@ export default function WorkspaceAiSection({
           onChange={(key, value) => setCredentials((previous) => ({ ...previous, [key]: value }))}
           saved={settings}
           organizationKeys={settings.organization_keys}
+          policy={policy?.enforced ? policy.effective : null}
         />
         {providerAgent && (
           <AgentSignIn
             key={`${organizationId}:${providerAgent}`}
             organizationId={organizationId}
             agent={providerAgent}
-            access={agentAccess(currentOrganization?.role, resolvingRole)}
+            access={agentAccess(
+              currentOrganization?.permissions,
+              currentOrganization?.role,
+              resolvingRole
+            )}
             heading="h3"
             level="workspace"
             unsaved={draftProvider !== current}
@@ -523,7 +531,7 @@ export default function WorkspaceAiSection({
         {headerActions}
       </div>
 
-      {!editable && <p className="form-hint">Only workspace admins can change AI settings.</p>}
+      {!editable && <p className="form-hint">{READ_ONLY_HINT}</p>}
       {error && <div className="alert alert-error">{error}</div>}
       {warning && <div className="alert alert-warning">{warning}</div>}
       {success && <div className="alert alert-success">{success}</div>}

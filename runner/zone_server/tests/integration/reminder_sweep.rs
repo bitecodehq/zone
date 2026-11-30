@@ -5,6 +5,7 @@ use chrono::Duration;
 use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
+use zone_server::db::fleet::claimant::Claimant;
 use zone_server::db::migrations;
 use zone_server::db::reminders;
 use zone_server::db::reminders::Delivered;
@@ -13,7 +14,6 @@ use zone_server::db::reminders::Sweep;
 
 const PREFIX: &str = "reminder_sweep";
 const LEASE: std::time::Duration = std::time::Duration::from_secs(3600);
-
 struct Firings {
     chat: Uuid,
     watch: Uuid,
@@ -45,14 +45,13 @@ async fn seed(pool: &PgPool) -> Firings {
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'member')",
+    crate::common::seat::seat(
+        pool,
+        workspace,
+        user,
+        zone_server::db::workspace_members::WorkspaceRole::Member,
     )
-    .bind(workspace)
-    .bind(user)
-    .execute(pool)
-    .await
-    .unwrap();
+    .await;
     sqlx::query(
         "INSERT INTO chats (id, workspace_id, title, model_name) VALUES ($1, $2, 'Sweep', 'test')",
     )
@@ -132,7 +131,7 @@ async fn the_fleet_sweep_takes_every_workspace_s_firings() {
     let mut claimed = Vec::new();
     for _ in 0..3 {
         claimed.push(
-            reminders::claim_turn(pool, Sweep::All, LEASE)
+            reminders::claim_turn(pool, Sweep::All, LEASE, Claimant::UNENFORCED)
                 .await
                 .unwrap()
                 .map(|turn| turn.reminder_id),

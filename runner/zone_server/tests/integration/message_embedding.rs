@@ -34,6 +34,7 @@ fn test_config() -> Config {
         jwt_secret: "test-secret-key-must-be-at-least-32-chars-long".to_string(),
         jwt_access_lifetime: 900,
         jwt_refresh_lifetime: 604800,
+        session_lifetime: 2_592_000,
         model_backend: Default::default(),
         agents: common::agents(),
         litellm_host: "http://localhost:4000".to_string(),
@@ -53,6 +54,8 @@ fn test_config() -> Config {
         comfyui: Default::default(),
         source_index: Default::default(),
         evaluation: Default::default(),
+        license_renewal: Default::default(),
+        shutdown: Default::default(),
         monitoring: Default::default(),
         chat: Default::default(),
         train_upload_limit_mb: 512,
@@ -64,6 +67,10 @@ fn test_config() -> Config {
         connect_urls: Vec::new(),
         mcp_enabled: true,
         mcp_commands: false,
+        trusted_proxies: Default::default(),
+        sso_requests_per_minute: zone_server::config::DEFAULT_SSO_REQUESTS_PER_MINUTE,
+        saml_permit_wait: common::SAML_PERMIT_WAIT,
+        admission_wait: common::ADMISSION_WAIT,
     }
 }
 

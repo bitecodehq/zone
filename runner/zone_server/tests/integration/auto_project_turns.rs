@@ -14,6 +14,7 @@ use zone_server::config::AutoProjectConfig;
 use zone_server::db::auto_projects::{
     self, Claim, Kind, PlannedTask, ProjectPlan, Stage, WriteError,
 };
+use zone_server::db::fleet::claimant::Claimant;
 use zone_server::db::migrations;
 use zone_server::db::tasks::{self, Origin};
 use zone_server::state::AppState;
@@ -24,7 +25,6 @@ use crate::common::{self, Database};
 
 const PREFIX: &str = "auto_project_turns";
 const DRIVES_SETTLE_WITHIN: Duration = Duration::from_secs(30);
-
 /// A lease short enough for a test to outlast, and a renewal well inside it.
 const SHORT_LEASE: Duration = Duration::from_secs(1);
 const SHORT_RENEWAL: Duration = Duration::from_millis(100);
@@ -143,9 +143,15 @@ impl Fixture {
 
     /// Another instance's claim on whatever is due under `lease`.
     async fn claim(&self, lease: Duration) -> Vec<auto_projects::Claim> {
-        auto_projects::claim_due(&self.database.pool, lease, PROJECTS_PER_TICK, &[])
-            .await
-            .unwrap()
+        auto_projects::claim_due(
+            &self.database.pool,
+            lease,
+            PROJECTS_PER_TICK,
+            &[],
+            Claimant::UNENFORCED,
+        )
+        .await
+        .unwrap()
     }
 
     /// Leave `project`'s claim unrenewed for longer than the driver's lease.
@@ -265,7 +271,9 @@ async fn a_drive_longer_than_its_lease_keeps_its_claim() {
     let taken = auto_project::lease::holding(
         fixture.database.pool.clone(),
         claim,
+        Claimant::UNENFORCED,
         SHORT_RENEWAL,
+        fixture.state.drain().clone(),
         |_| async {
             tokio::time::sleep(SHORT_LEASE * 3).await;
             fixture.claim(SHORT_LEASE).await
@@ -298,7 +306,9 @@ async fn a_stale_drivers_release_leaves_the_claim_that_took_over() {
     };
 
     let pool = &fixture.database.pool;
-    let stale_renewed = auto_projects::renew(pool, stale).await.unwrap();
+    let stale_renewed = auto_projects::renew(pool, stale, Claimant::UNENFORCED)
+        .await
+        .unwrap();
     let stale_released = auto_projects::release(pool, stale).await.unwrap();
     let retaken = fixture.claim(Duration::from_secs(60 * 60)).await;
     let current_released = auto_projects::release(pool, current).await.unwrap();
@@ -346,7 +356,9 @@ async fn a_tick_leaves_a_lapsed_claim_to_the_drive_still_running_it() {
     .await;
     let owner = fixture.owner(claim.project_id).await;
     let pool = &fixture.database.pool;
-    let renewed = auto_projects::renew(pool, claim).await.unwrap();
+    let renewed = auto_projects::renew(pool, claim, Claimant::UNENFORCED)
+        .await
+        .unwrap();
     let released = auto_projects::release(pool, claim).await.unwrap();
     fixture.driving.remove(&claim.project_id);
     fixture.database.cleanup().await;
@@ -411,7 +423,9 @@ async fn a_drive_told_its_claim_was_lost_stops_at_its_next_step() {
     let (noticed, driven) = auto_project::lease::holding(
         fixture.database.pool.clone(),
         stale,
+        Claimant::UNENFORCED,
         SHORT_RENEWAL,
+        fixture.state.drain().clone(),
         |lease: Lease| async move {
             let noticed = tokio::time::timeout(NOTICED_WITHIN, async {
                 while !lease.lost() {
@@ -461,7 +475,9 @@ async fn a_drive_whose_claim_was_taken_over_cannot_admit_a_run() {
     let (admission, lost) = auto_project::lease::holding(
         fixture.database.pool.clone(),
         stale,
+        Claimant::UNENFORCED,
         UNRENEWED,
+        fixture.state.drain().clone(),
         |lease: Lease| async move {
             let drive = driver::Drive {
                 state,
@@ -490,4 +506,79 @@ async fn a_drive_whose_claim_was_taken_over_cannot_admit_a_run() {
         admitted, 0,
         "no run is started under a claim that was taken over"
     );
+}
+
+#[tokio::test]
+async fn a_draining_replica_claims_no_project() {
+    let fixture = Fixture::new().await;
+    let task = fixture.project("Due while draining").await;
+    let project = fixture.project_of(task).await;
+    fixture.state.drain().begin();
+
+    fixture.tick().await;
+    let owner = fixture.owner(project).await;
+    let admitted = fixture.unattended_runs(task).await;
+    let driven: bool =
+        sqlx::query_scalar("SELECT auto_driven_at IS NOT NULL FROM projects WHERE id = $1")
+            .bind(project)
+            .fetch_one(&fixture.database.pool)
+            .await
+            .unwrap();
+    let claimable = fixture.claim(SHORT_LEASE).await.len();
+    fixture.database.cleanup().await;
+
+    assert_eq!(
+        owner, None,
+        "a replica that is shutting down claims nothing"
+    );
+    assert_eq!(admitted, 0);
+    assert!(!driven, "the project was never driven here");
+    assert_eq!(
+        claimable, 1,
+        "the project is left due for a replica that stays up"
+    );
+}
+
+#[tokio::test]
+async fn a_drive_stops_at_its_next_step_once_its_replica_drains_and_keeps_its_claim_to_give_back() {
+    const NOTICED_WITHIN: Duration = Duration::from_secs(10);
+    let fixture = Fixture::new().await;
+    fixture.project("Interrupted").await;
+    let [claim] = fixture.claim(SHORT_LEASE).await[..] else {
+        panic!("the one open project is claimed");
+    };
+    let drain = fixture.state.drain().clone();
+
+    let noticed = auto_project::lease::holding(
+        fixture.database.pool.clone(),
+        claim,
+        Claimant::UNENFORCED,
+        SHORT_RENEWAL,
+        drain.clone(),
+        |lease: Lease| async move {
+            drain.begin();
+            let noticed = tokio::time::timeout(NOTICED_WITHIN, async {
+                while !lease.lost() {
+                    tokio::time::sleep(SHORT_RENEWAL).await;
+                }
+            })
+            .await
+            .is_ok();
+            tokio::time::sleep(SHORT_LEASE * 2).await;
+            noticed
+        },
+    )
+    .await;
+    let released = auto_projects::release(&fixture.database.pool, claim)
+        .await
+        .unwrap();
+    let claimable = fixture.claim(SHORT_LEASE).await.len();
+    fixture.database.cleanup().await;
+
+    assert!(noticed, "a drain tells the drive to stop at its next step");
+    assert!(
+        released,
+        "the drive kept renewing until it stopped, so its claim was still its own to give back"
+    );
+    assert_eq!(claimable, 1, "another replica takes the project at once");
 }
