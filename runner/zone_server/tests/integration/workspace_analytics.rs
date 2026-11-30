@@ -810,6 +810,46 @@ async fn models_partition_the_runs_with_a_bucket_for_runs_without_one() {
 }
 
 #[tokio::test]
+async fn a_run_counts_toward_the_model_its_endpoint_answered_under() {
+    let board = Board::new().await;
+    let seeder = board.seeder();
+    let task = seeder.task(None, COMPLETE, MEMBER).await;
+    let run = seeder
+        .run(
+            task,
+            Run {
+                status: COMPLETED,
+                model: Some(FAST_MODEL),
+                finished: Some(seeder.ago(Duration::hours(1))),
+                artifacts: json!({}),
+            },
+        )
+        .await;
+    sqlx::query("UPDATE task_runs SET answered_model = $2 WHERE id = $1")
+        .bind(run)
+        .bind(DEEP_MODEL)
+        .execute(board.pool())
+        .await
+        .expect("the answered model is recorded");
+
+    let body = board.overview("").await;
+    let models = &body["models"];
+    assert_eq!(
+        count(&bucket(models, "model", Some(DEEP_MODEL))["outcomes"]["total"]),
+        1,
+        "{body}"
+    );
+    assert!(
+        models
+            .as_array()
+            .expect("a list of models")
+            .iter()
+            .all(|breakdown| breakdown["model"] != FAST_MODEL),
+        "the run counted toward {FAST_MODEL}, the name it asked for: {body}"
+    );
+}
+
+#[tokio::test]
 async fn pull_requests_opened_in_the_window_are_timed_from_their_newest_run() {
     let board = Board::new().await;
     seed(&board).await;

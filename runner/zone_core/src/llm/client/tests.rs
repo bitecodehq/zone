@@ -1637,6 +1637,103 @@ fn a_client_reports_only_what_the_agent_it_now_runs_on_reported() {
     assert_eq!(http.occupancy(), None);
 }
 
+#[test]
+fn a_client_handed_to_an_agent_names_no_model_the_endpoint_answered_under() {
+    let client = LlmClient::new(LlmConfig::new("http://localhost:4000", "fast", "key"));
+    client.reported.answer("qwen3.8-27b");
+    assert_eq!(client.answered_model().as_deref(), Some("qwen3.8-27b"));
+
+    let handed = client.with_backend(LlmBackend::cli(AgentKind::Claude, settings()));
+    assert_eq!(
+        handed.answered_model(),
+        None,
+        "the endpoint's model was kept as the agent's after the turn handed over"
+    );
+}
+
+/// A self-hosted endpoint names the model that answered, which a proxy
+/// resolves to whatever it routed the request to.
+mod endpoint_model {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const SERVED: &str = "qwen3.8-27b-uncensored";
+
+    async fn served(body: ResponseTemplate) -> (MockServer, LlmClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(body)
+            .mount(&server)
+            .await;
+        let client = LlmClient::new(endpoint(&server.uri(), ""));
+        assert_eq!(client.answered_model(), None);
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn a_buffered_turn_names_the_model_the_endpoint_answered_under() {
+        let answer = json!({
+            "id": "cmpl-1",
+            "object": "chat.completion",
+            "model": SERVED,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        });
+        let (_server, client) = served(ResponseTemplate::new(200).set_body_json(answer)).await;
+
+        let answered = client
+            .chat_with_model("auto", &[Message::user("hi")], None)
+            .await
+            .expect("an answer");
+
+        assert_eq!(answered.model, SERVED);
+        assert_eq!(client.answered_model().as_deref(), Some(SERVED));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_turn_names_the_model_its_chunks_answered_under() {
+        let body = format!(
+            "data: {{\"model\":\"{SERVED}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let (_server, client) = served(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .await;
+
+        let stream = client
+            .chat_stream_with_model("auto", &[Message::user("hi")], None)
+            .await
+            .expect("a stream");
+        let (delivered, failure) = collected(stream).await;
+
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(spoken(&delivered), "hi");
+        assert_eq!(client.answered_model().as_deref(), Some(SERVED));
+    }
+
+    /// A server that names no model has reported nothing, and the run keeps
+    /// the model it asked for rather than recording a blank.
+    #[tokio::test]
+    async fn a_turn_the_endpoint_names_no_model_for_reports_none() {
+        let answer = json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        });
+        let (_server, client) = served(ResponseTemplate::new(200).set_body_json(answer)).await;
+
+        client
+            .chat_with_model("qwen3.8-27b", &[Message::user("hi")], None)
+            .await
+            .expect("an answer");
+
+        assert_eq!(client.answered_model(), None);
+    }
+}
+
 #[tokio::test]
 async fn the_session_an_agent_announces_rides_the_chunk_it_arrived_on() {
     let events = agent_events(vec![

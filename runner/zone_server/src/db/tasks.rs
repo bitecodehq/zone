@@ -2316,6 +2316,7 @@ pub async fn run_mode(pool: &PgPool, run_id: Uuid) -> DbResult<Option<RunMode>> 
 
 /// Keep the model a run resolved to on the run, fenced on the lease like
 /// every write a run makes about itself. A reviewer is chosen against it.
+/// What answered under the model it resolved to before is not this one's.
 pub async fn record_run_model(
     pool: &PgPool,
     run: Uuid,
@@ -2323,7 +2324,30 @@ pub async fn record_run_model(
     model: &str,
 ) -> DbResult<bool> {
     Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE task_runs SET model = $3 WHERE id = $1 AND owner IS NOT DISTINCT FROM $2 \
+        "UPDATE task_runs SET model = $3, answered_model = NULL \
+         WHERE id = $1 AND owner IS NOT DISTINCT FROM $2 \
+         AND status IN {ACTIVE_RUN_STATUSES} AND heartbeat_at > NOW() - INTERVAL '60 seconds'"
+    )))
+    .bind(run)
+    .bind(owner)
+    .bind(model)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Keep the name the endpoint answered a run under beside the model the run
+/// resolved to, which the reviewer is still chosen against, fenced on the
+/// lease like [`record_run_model`].
+pub async fn record_answered_model(
+    pool: &PgPool,
+    run: Uuid,
+    owner: Uuid,
+    model: &str,
+) -> DbResult<bool> {
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE task_runs SET answered_model = $3 WHERE id = $1 AND owner IS NOT DISTINCT FROM $2 \
          AND status IN {ACTIVE_RUN_STATUSES} AND heartbeat_at > NOW() - INTERVAL '60 seconds'"
     )))
     .bind(run)
