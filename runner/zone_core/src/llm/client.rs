@@ -10,7 +10,7 @@ use abnegate_llm::{
     ChatResponse, ChatStreamChunk, Choice, Completion, CompletionRequest, Effort, Error, LlmConfig,
     Message, RequestOptions, ToolDefinition,
 };
-use futures::Stream;
+use futures::{Stream, StreamExt};
 
 use super::backend::LlmBackend;
 use super::cli::{BuiltinTools, Observer, SignIn, Toolset, confined};
@@ -133,6 +133,16 @@ impl LlmClient {
             .latest()
             .filter(|(reporter, _)| reporter == agent)
             .map(|(_, occupancy)| occupancy)
+    }
+
+    /// The name the endpoint this client runs on last answered under, which a
+    /// proxy resolves to whichever model it routed the request to. A coding
+    /// agent names none, so a client handed over to one answers `None`.
+    pub fn answered_model(&self) -> Option<String> {
+        match self.backend {
+            LlmBackend::Http => self.reported.answered(),
+            LlmBackend::Cli { .. } => None,
+        }
     }
 
     /// Ask the provider to halt on these strings. Custom GGUFs often ignore
@@ -269,10 +279,12 @@ impl LlmClient {
             sign_in,
         } = &self.backend
         else {
-            return self
+            let answered = self
                 .endpoint
                 .chat_with_options(model, messages, tools, options)
-                .await;
+                .await?;
+            self.reported.answer(&answered.model);
+            return Ok(answered);
         };
 
         refuse_tools(tools, *agent)?;
@@ -322,7 +334,14 @@ impl LlmClient {
                 .endpoint
                 .chat_stream_with_options(model, messages, tools, options)
                 .await?;
-            return Ok(Box::pin(stream));
+            let reported = self.reported.clone();
+            return Ok(Box::pin(stream.inspect(move |chunk| {
+                if let Ok(chunk) = chunk
+                    && let Some(model) = &chunk.model
+                {
+                    reported.answer(model);
+                }
+            })));
         };
 
         refuse_tools(tools, *agent)?;

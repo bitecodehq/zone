@@ -556,6 +556,13 @@ fn settled(frames: &[Value]) -> bool {
     frames.iter().any(|frame| frame["type"] == WAIT_SETTLED)
 }
 
+fn broken(prose: &str) -> ResponseTemplate {
+    let content = json!({"model": MODEL, "choices": [{"index": 0, "delta": {"content": prose}, "finish_reason": null}]});
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!("data: {content}\n\ndata: invalid-json\n\n"))
+}
+
 #[tokio::test]
 async fn auto_approve_asks_for_a_call_above_the_ceiling() {
     let server = Server::start(Backend::Http).await;
@@ -940,6 +947,54 @@ async fn a_turn_resumed_after_a_wait_keeps_what_a_domain_list_readmits_and_audit
     assert!(
         refused.contains(&Denial::Domain.to_string()),
         "{FOREIGN} is not on the list: {refused}"
+    );
+    let audits = denials(server.pool()).await;
+    let [audit] = audits.as_slice() else {
+        panic!("one refusal, one audit: {audits:?}");
+    };
+    assert_eq!(audit.resource_id, Some(chat));
+    let values = audit.new_values.as_ref().expect("the denial's values");
+    assert_eq!(values["code"], Denial::Domain.code());
+    assert_eq!(values["detail"], FOREIGN);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_turn_resumed_after_its_stream_broke_keeps_the_policy_it_started_under() {
+    let server = Server::start(Backend::Http).await;
+    server.restrict(json!({"domains": [ADMITTED]})).await;
+    server.license(&active()).await;
+
+    let chat = server.chat(MODEL, json!({})).await;
+    server.script.push(broken("Half an answer"));
+    server.script.push(calls(
+        "",
+        vec![tool(
+            "foreign",
+            FETCH_URL,
+            json!({"url": format!("https://{FOREIGN}/")}),
+        )],
+    ));
+    server.script.push(answer(ANSWER));
+    let frames = server.turn(chat, "Fetch it.", None).await;
+    let ended = frames
+        .iter()
+        .find(|frame| frame["type"] == MESSAGE_END)
+        .expect("the turn ends");
+    assert!(
+        ended["error"].is_null(),
+        "a stream that broke once is resumed, not reported: {ended}"
+    );
+
+    let completions = server.completions().await;
+    let [_, _, last] = completions.as_slice() else {
+        panic!("the broken round, the resumed fetch and the answer: {completions:?}");
+    };
+    let refused = result(last, "foreign");
+    assert!(
+        refused.contains(&Denial::Domain.to_string()),
+        "the resumed round still holds fetch_url to the domains: {refused}"
     );
     let audits = denials(server.pool()).await;
     let [audit] = audits.as_slice() else {

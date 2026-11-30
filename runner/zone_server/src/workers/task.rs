@@ -10,16 +10,10 @@ use abnegate_agent::context::Entry;
 use abnegate_agent::tool::MAXIMUM_SLEEP;
 use abnegate_agent::tool::Session;
 use abnegate_agent::tool::job::Jobs;
-use abnegate_agent_cli::CREDITS_REQUIRED;
-use abnegate_agent_cli::LONG_CONTEXT_CREDITS_REQUIRED;
-use abnegate_agent_cli::PROSE_EXCEEDED;
 use abnegate_http::Backoff;
-use abnegate_http::RetryAfter;
-use abnegate_http::contains_standalone_status;
 use abnegate_llm::Limit;
 use abnegate_llm::Message as LlmMessage;
 use futures::StreamExt;
-use reqwest::StatusCode;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::future::Future;
@@ -66,6 +60,9 @@ use crate::services::backend::Resolved;
 use crate::services::chat::session;
 use crate::services::chat::session::RunContext;
 use crate::services::endpoint::Endpoint;
+use crate::services::failure::Failure;
+use crate::services::failure::classify;
+use crate::services::failure::classify_agent;
 use crate::services::failure::unreachable;
 use crate::services::fleet;
 use crate::services::login::identity::LoginIdentity;
@@ -231,41 +228,6 @@ impl Permit {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-/// How a failed attempt may be recovered.
-///
-/// A terminal failure is one a byte-identical retry cannot survive: bad
-/// credentials, a malformed or oversized request, a missing model, a refusal,
-/// or a run that already burned its whole budget. Retrying those spends the
-/// budget again and can duplicate the side effects the attempt already had.
-///
-/// A usage limit that another of the organization's logins can run past is
-/// rerouted: the run moves to that login at once, at no cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
-    Terminal,
-    Transient,
-    RateLimited { retry_after: Option<Duration> },
-    Rerouted,
-}
-
-impl Failure {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Terminal => "terminal",
-            Self::Transient => "transient",
-            Self::RateLimited { .. } => "rate_limited",
-            Self::Rerouted => "rerouted",
-        }
-    }
-
-    fn retry_after(self) -> Option<Duration> {
-        match self {
-            Self::RateLimited { retry_after } => retry_after,
-            Self::Terminal | Self::Transient | Self::Rerouted => None,
-        }
     }
 }
 
@@ -654,113 +616,6 @@ struct Stopped {
     fault: Fault,
     attempts: u32,
     exhausted: bool,
-}
-
-const RATE_LIMIT_MARKERS: &[&str] = &[
-    "quota exceeded",
-    "rate limit",
-    "rate_limit",
-    "ratelimit",
-    "resource exhausted",
-    "retry-after",
-    "retry_after",
-    "too many requests",
-];
-
-/// How abnegate-agent-cli begins a coding agent's failure that a retry of the
-/// same prompt meets again: prose past the output limit, and a model or a
-/// context the signed-in account cannot spend usage credits on.
-const AGENT_TERMINAL_MARKERS: &[&str] = &[
-    PROSE_EXCEEDED,
-    CREDITS_REQUIRED,
-    LONG_CONTEXT_CREDITS_REQUIRED,
-];
-
-const TERMINAL_MARKERS: &[&str] = &[
-    "access denied",
-    "authentication",
-    "bad request",
-    "budget exhausted",
-    "canceled",
-    "cancelled",
-    "content policy",
-    "content_filter",
-    "content_policy",
-    "context length",
-    "context window",
-    "invalid api key",
-    "invalid model",
-    "invalid request",
-    "invalid_api_key",
-    "invalid_request_error",
-    "malformed",
-    "maximum context",
-    "model not found",
-    "model_not_found",
-    "no such model",
-    "not supported",
-    "permission denied",
-    "unauthorized",
-    "unsupported",
-];
-
-const TERMINAL_STATUSES: &[StatusCode] = &[
-    StatusCode::BAD_REQUEST,
-    StatusCode::UNAUTHORIZED,
-    StatusCode::FORBIDDEN,
-    StatusCode::NOT_FOUND,
-    StatusCode::UNPROCESSABLE_ENTITY,
-];
-
-/// Rate limits are matched first: a throttled request is recoverable even when
-/// the provider dresses it up in the same vocabulary as a rejected one.
-fn classify(message: &str) -> Failure {
-    let lowered = message.to_ascii_lowercase();
-    if RATE_LIMIT_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-        || contains_standalone_status(&lowered, StatusCode::TOO_MANY_REQUESTS.as_u16())
-    {
-        return Failure::RateLimited {
-            retry_after: hint(&lowered),
-        };
-    }
-    if TERMINAL_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-        || TERMINAL_STATUSES
-            .iter()
-            .any(|status| contains_standalone_status(&lowered, status.as_u16()))
-    {
-        return Failure::Terminal;
-    }
-    Failure::Transient
-}
-
-/// The wait `text` asks for. A zero wait is still a rate limit, so it takes
-/// the rate-limit curve rather than retrying at once.
-fn hint(text: &str) -> Option<Duration> {
-    RetryAfter::from_text(text).filter(|delay| !delay.is_zero())
-}
-
-/// [`classify`] for a coding agent's own words, where a failure no retry
-/// survives is terminal and a subscription that ran out, in any of
-/// [`abnegate_llm::provider::LIMIT_WORDINGS`], backs off like any rate
-/// limit. Only a coding agent's own words are read for those: an endpoint's
-/// failure that happens to use them is judged by [`classify`] alone.
-fn classify_agent(words: &str) -> Failure {
-    if AGENT_TERMINAL_MARKERS
-        .iter()
-        .any(|marker| words.contains(marker))
-    {
-        return Failure::Terminal;
-    }
-    if Limit::worded(words) {
-        return Failure::RateLimited {
-            retry_after: hint(words),
-        };
-    }
-    classify(words)
 }
 
 /// Callback that persists task execution events to the database
@@ -2700,7 +2555,23 @@ async fn attempt_run<'a>(
 
     let outcome = turns.await;
     record_usage(&mut metered).await;
+    record_answered_model(state, run_id, owner, &llm).await;
     outcome
+}
+
+/// Keep the name the endpoint answered the attempt under, which a proxy
+/// resolves to the model it routed to. An endpoint that names none leaves the
+/// run's analytics on the model it resolved to.
+async fn record_answered_model(state: &AppState, run: Uuid, owner: Uuid, llm: &LlmClient) {
+    let Some(model) = llm.answered_model() else {
+        return;
+    };
+    if !matches!(
+        tasks::record_answered_model(state.db(), run, owner, &model).await,
+        Ok(true)
+    ) {
+        tracing::debug!(%run, model, "Could not record the model the endpoint answered under");
+    }
 }
 
 /// Records what the attempt metered, and lets the meter go only once that returns: a stop that
@@ -5231,8 +5102,10 @@ mod tests {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    use crate::services::failure::AGENT_TERMINAL_MARKERS;
     use abnegate_agent_cli::{
-        AgentEvent, AgentKind, CREDITS_UNCONFIRMED, DEFAULT_OUTPUT_LIMIT, STDERR_HEADING,
+        AgentEvent, AgentKind, CREDITS_REQUIRED, CREDITS_UNCONFIRMED, DEFAULT_OUTPUT_LIMIT,
+        LONG_CONTEXT_CREDITS_REQUIRED, PROSE_EXCEEDED, STDERR_HEADING,
     };
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -8416,7 +8289,7 @@ mod cli_tests {
     use crate::services::agent::home::CLAUDE_CODE_OAUTH_TOKEN;
     use crate::services::login::claude::Sealed;
     use abnegate_agent_cli::login::claude::Tokens;
-    use abnegate_agent_cli::{AgentKind, CliSettings};
+    use abnegate_agent_cli::{AgentKind, CREDITS_REQUIRED, CliSettings};
     use abnegate_llm::{Credential, LlmConfig};
     use abnegate_secret::SecretValue;
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -8425,12 +8298,16 @@ mod cli_tests {
     use serde_json::{Value, json};
     use std::path::PathBuf;
     use tempfile::TempDir;
-    use wiremock::MockServer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
     use zone_core::llm::SignIn;
     use zone_core::llm::Toolset;
     use zone_enterprise::policy::{Effective, Rules};
 
     const ANSWER: &str = "Wrote it.";
+    /// The model a self-hosted endpoint answers under, which is not the name
+    /// the run asked it for.
+    const ANSWERED_ON: &str = "qwen3.8-27b-uncensored";
     const EXECUTABLE: &str = "claude";
     const ARGUMENTS: &str = "arguments";
     const PROMPT: &str = "prompt";
@@ -8694,6 +8571,18 @@ mod cli_tests {
                 agent: AgentKind::Claude,
                 executable: Some(agent.path(EXECUTABLE)),
             },
+            litellm_host: provider.uri(),
+            ollama_host: provider.uri(),
+            ..crate::state::test_config()
+        }
+    }
+
+    /// An instance that runs its turns on the OpenAI-compatible endpoint
+    /// `provider` serves, as a self-hosted instance does, rather than on a
+    /// coding agent.
+    fn served(provider: &MockServer) -> Config {
+        Config {
+            model_backend: ModelBackend::LiteLlm,
             litellm_host: provider.uri(),
             ollama_host: provider.uri(),
             ..crate::state::test_config()
@@ -10009,6 +9898,90 @@ mod cli_tests {
             .find(|window| window.name == zone_core::llm::window::FIVE_HOURS)
             .unwrap_or_else(|| panic!("no five-hour window in {windows:?}"));
         assert_eq!(window.used_percent, Some(50.0));
+    }
+
+    /// A self-hosted instance: the endpoint answers under the model it
+    /// routed the request to, which a proxy resolves from the name the run
+    /// asked for. The run records what answered beside what it asked for,
+    /// which the reviewer is still chosen against.
+    #[tokio::test]
+    async fn a_run_records_the_model_its_endpoint_answered_under() {
+        let _execution = EXECUTION.lock().await;
+        let fixture = Fixture::new(false).await;
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "model": ANSWERED_ON,
+                            "choices": [{"index": 0, "delta": {"content": ANSWER}, "finish_reason": "stop"}],
+                        })
+                    )),
+            )
+            .mount(&provider)
+            .await;
+        let state = fixture.state(served(&provider));
+
+        execute(&state, &fixture).await;
+
+        let finished = fixture.finished().await;
+        let asked = tasks::run_mode(&fixture.pool, fixture.run)
+            .await
+            .unwrap()
+            .and_then(|mode| mode.model);
+        let answered: Option<String> =
+            sqlx::query_scalar("SELECT answered_model FROM task_runs WHERE id = $1")
+                .bind(fixture.run)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        fixture.remove().await;
+        assert_eq!(
+            finished.status, RUN_COMPLETED,
+            "{:?}",
+            finished.error_message
+        );
+        assert_eq!(
+            answered.as_deref(),
+            Some(ANSWERED_ON),
+            "the run kept only {asked:?}, the name it asked the endpoint for"
+        );
+        assert!(
+            asked.is_some_and(|asked| asked != ANSWERED_ON),
+            "what answered replaced the model the reviewer is chosen against"
+        );
+    }
+
+    /// An attempt that moves to another backend runs on what that backend
+    /// resolves, and what the endpoint answered an earlier attempt under is
+    /// not its own.
+    #[tokio::test]
+    async fn a_run_resolved_anew_forgets_what_answered_before() {
+        let fixture = Fixture::new(false).await;
+        let owner = fixture.claim().await;
+        assert!(
+            tasks::record_answered_model(&fixture.pool, fixture.run, owner, ANSWERED_ON)
+                .await
+                .unwrap()
+        );
+        assert!(
+            tasks::record_run_model(&fixture.pool, fixture.run, owner, REFUSED_MODEL)
+                .await
+                .unwrap()
+        );
+
+        let answered: Option<String> =
+            sqlx::query_scalar("SELECT answered_model FROM task_runs WHERE id = $1")
+                .bind(fixture.run)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        fixture.remove().await;
+        assert_eq!(answered, None);
     }
 
     /// Start the fixture's run on `state` under [`Agent::lingering`], wait
