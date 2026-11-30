@@ -83,7 +83,7 @@ const PULL_REQUESTS = [
       changed_files: 6,
       checks: 'pending',
       mergeable: 'blocked',
-      auto_merge: { enabled: false, unavailable: 'Coming soon.' },
+      auto_merge: { enabled: false, held: false, unavailable: 'Coming soon.' },
       draft_unavailable: 'Coming soon.',
       observed_at: sentAt,
     },

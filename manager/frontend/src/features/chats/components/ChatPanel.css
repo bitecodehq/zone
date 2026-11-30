@@ -433,6 +433,26 @@
   color: var(--chat-change-pending);
 }
 
+.chat-change-review {
+  flex-shrink: 0;
+  padding: 0 var(--ui-space-1);
+  border: 1px solid var(--chat-change-pending);
+  border-radius: var(--ui-radius-full);
+  color: var(--chat-change-pending);
+  line-height: 1.4;
+}
+
+.chat-change-review.is-clean {
+  border-color: var(--chat-change-added);
+  color: var(--chat-change-added);
+}
+
+.chat-change-review.is-findings,
+.chat-change-review.is-failed {
+  border-color: var(--chat-change-removed);
+  color: var(--chat-change-removed);
+}
+
 .chat-change-auto {
   flex-shrink: 0;
   padding: 0 var(--ui-space-1);

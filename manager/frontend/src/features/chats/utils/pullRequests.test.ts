@@ -5,6 +5,7 @@ import {
   pullRequestKind,
   pullRequestName,
   pullRequestTitle,
+  reviewReading,
   threadsLabel,
 } from './pullRequests';
 
@@ -17,11 +18,12 @@ const STATUS: PullRequestStatus = {
   changed_files: 1,
   checks: 'passing',
   mergeable: 'clean',
-  auto_merge: { enabled: false, unavailable: null },
+  auto_merge: { enabled: false, held: false, unavailable: null },
   draft_unavailable: null,
   merge_unavailable: null,
   threads: null,
   comments: null,
+  review: null,
   observed_at: '2026-11-05T10:00:00Z',
 };
 
@@ -116,5 +118,43 @@ describe('threadsLabel', () => {
 
   it('names nothing for a count that was never read', () => {
     expect(threadsLabel({ comments: null, threads: null })).toBe('');
+  });
+});
+
+describe('reviewReading', () => {
+  const reviewed = {
+    phase: 'reviewed',
+    reviewer: 'gemma3:27b',
+    verdict: 'approve',
+    summary: null,
+    findings: [],
+    reason: null,
+    reviewed_at: '2026-11-05T10:05:00Z',
+  } as const;
+
+  it('reads a review that is waiting or running as reviewing', () => {
+    expect(reviewReading({ ...reviewed, phase: 'waiting', verdict: null })?.text).toBe('Reviewing');
+    expect(reviewReading({ ...reviewed, phase: 'reviewing', verdict: null })?.text).toBe(
+      'Reviewing'
+    );
+  });
+
+  it('reads an approval that found nothing as reviewed with no findings', () => {
+    expect(reviewReading(reviewed)).toEqual({
+      signal: 'clean',
+      text: 'Reviewed',
+      label: 'Reviewed: no findings',
+    });
+  });
+
+  it('reads a request for changes that listed nothing as changes requested', () => {
+    expect(reviewReading({ ...reviewed, verdict: 'request_changes' })?.text).toBe(
+      'Changes requested'
+    );
+  });
+
+  it('reads nothing when a bot reviewed the head or the review is off', () => {
+    expect(reviewReading({ ...reviewed, phase: 'bot' })).toBeNull();
+    expect(reviewReading(null)).toBeNull();
   });
 });

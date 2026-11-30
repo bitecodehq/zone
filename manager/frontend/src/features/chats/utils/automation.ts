@@ -16,6 +16,7 @@ const BELL = 'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.4
 const BOLT = 'M13 2 3 14h9l-1 8 10-12h-9l1-8z';
 const WRENCH = 'M14.7 6.3a4 4 0 0 1-5 5L5 16v3h3l4.7-4.7a4 4 0 0 0 5-5l-2.4 2.4-2.1-2.1Z';
 const TICK = 'M9 11l3 3L22 4M21 12a9 9 0 1 1-6.2-8.6';
+const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z';
 
 function reminderDetail(metadata: MessageMetadata): string | undefined {
   const id = metadata.reminder_id;
@@ -51,6 +52,14 @@ const AUTOMATION_KINDS: ReadonlyMap<string, AutomationKind> = new Map([
       label: 'Auto-fix',
       description: 'Written by auto-fix as it worked on a pull request of this chat.',
       icon: WRENCH,
+    },
+  ],
+  [
+    'pull_request_review',
+    {
+      label: 'Review',
+      description: "Written by Zone's independent review of a pull request of this chat.",
+      icon: EYE,
     },
   ],
   [

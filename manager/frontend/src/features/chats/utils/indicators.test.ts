@@ -22,11 +22,12 @@ const STATUS: PullRequestStatus = {
   changed_files: 1,
   checks: 'passing',
   mergeable: 'clean',
-  auto_merge: { enabled: false, unavailable: null },
+  auto_merge: { enabled: false, held: false, unavailable: null },
   threads: { open: 0, resolved: 0 },
   comments: null,
   draft_unavailable: null,
   merge_unavailable: null,
+  review: null,
   observed_at: '2026-11-13T10:00:00Z',
 };
 

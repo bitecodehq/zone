@@ -576,13 +576,52 @@ export const PULL_REQUEST_CONNECTIONS = [
 export type PullRequestConnection = (typeof PULL_REQUEST_CONNECTIONS)[number];
 
 export interface PullRequestAutoMerge {
+  /** Whether GitHub's own auto-merge is set on it. */
   enabled: boolean;
+  /** Whether Zone merges it itself once its head is reviewed with nothing to change. */
+  held: boolean;
   unavailable: string | null;
 }
 
 export interface PullRequestThreads {
   open: number;
   resolved: number;
+}
+
+export const PULL_REQUEST_REVIEW_PHASES = [
+  'waiting',
+  'bot',
+  'reviewing',
+  'reviewed',
+  'failed',
+] as const;
+/**
+ * Where Zone's independent review of a pull request's head stands: waiting out a review bot's
+ * grace, left to the bot that reviewed it, running, finished, or ended without a verdict.
+ */
+export type PullRequestReviewPhase = (typeof PULL_REQUEST_REVIEW_PHASES)[number];
+
+export const PULL_REQUEST_REVIEW_VERDICTS = ['approve', 'request_changes'] as const;
+export type PullRequestReviewVerdict = (typeof PULL_REQUEST_REVIEW_VERDICTS)[number];
+
+export interface PullRequestReviewFinding {
+  id: string;
+  severity: string;
+  file?: string | null;
+  line?: number | null;
+  title: string;
+  detail: string;
+}
+
+/** Zone's independent review of a pull request's head, which holds it back until it finds nothing. */
+export interface PullRequestReview {
+  phase: PullRequestReviewPhase;
+  reviewer: string | null;
+  verdict: PullRequestReviewVerdict | null;
+  summary: string | null;
+  findings: PullRequestReviewFinding[];
+  reason: string | null;
+  reviewed_at: string | null;
 }
 
 export const CHAT_ACTIVITIES = ['writing', 'awaiting_approval', 'awaiting_answer', 'idle'] as const;
@@ -647,6 +686,8 @@ export interface PullRequestStatus {
   threads: PullRequestThreads | null;
   /** How many comments its conversation carries, or unknown if GitHub could not be asked. */
   comments: number | null;
+  /** Zone's review of its head, or null when that is turned off or it is no longer open. */
+  review: PullRequestReview | null;
   observed_at: string;
 }
 

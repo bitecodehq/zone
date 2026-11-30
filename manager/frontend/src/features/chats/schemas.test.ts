@@ -376,7 +376,7 @@ describe('a pull request status', () => {
     changed_files: 1,
     checks: 'passing',
     mergeable: 'clean',
-    auto_merge: { enabled: false, unavailable: null },
+    auto_merge: { enabled: false, held: false, unavailable: null },
     draft_unavailable: null,
     merge_unavailable: null,
     observed_at: '2026-11-05T10:00:00Z',
@@ -401,6 +401,39 @@ describe('a pull request status', () => {
   it('reads a comment count no server could send, or none at all, as unknown', () => {
     for (const comments of [-1, 1.5, undefined]) {
       expect(PullRequestStatusSchema.parse({ ...status, comments }).comments).toBeNull();
+    }
+  });
+
+  it("keeps Zone's review of the head with what it found", () => {
+    const review = {
+      phase: 'reviewed',
+      reviewer: 'gemma3:27b',
+      verdict: 'request_changes',
+      summary: 'The total ignores tax.',
+      findings: [
+        {
+          id: 'r1-1',
+          severity: 'major',
+          file: 'src/cart.ts',
+          line: 3,
+          title: 'Tax is ignored',
+          detail: 'Add it.',
+        },
+      ],
+      reason: null,
+      reviewed_at: '2026-11-05T10:05:00Z',
+    };
+
+    const parsed = PullRequestStatusSchema.parse({ ...status, review });
+
+    expect(parsed.review?.phase).toBe('reviewed');
+    expect(parsed.review?.findings).toHaveLength(1);
+    expect(parsed.review?.findings[0]?.title).toBe('Tax is ignored');
+  });
+
+  it('reads a review it cannot make sense of, or none, as no review', () => {
+    for (const review of [{ phase: 'pondering' }, undefined, null]) {
+      expect(PullRequestStatusSchema.parse({ ...status, review }).review).toBeNull();
     }
   });
 });

@@ -2,6 +2,7 @@ import { ActionMenu, type ActionMenuItem } from '@zone/ui';
 import type { ChatPullRequest, PullRequestChange } from '../types';
 import {
   AUTO_FIXING_HINT,
+  AUTO_MERGE_HELD_HINT,
   AUTO_MERGE_HINT,
   connectionHint,
   mergeReading,
@@ -13,6 +14,7 @@ import {
 import { MenuIcon } from './MenuIcon';
 import { PullRequestStatusIcon } from './PullRequestStatusIcon';
 import { ReviewThreads } from './ReviewThreads';
+import { ZoneReview } from './ZoneReview';
 
 export interface PullRequestItemProps {
   pullRequest: ChatPullRequest;
@@ -70,6 +72,7 @@ function menuItems({
   const open = status?.state === 'open';
   if (open) {
     const autoMerge = status.auto_merge;
+    const autoMerging = autoMerge.enabled || autoMerge.held;
     const mergeHint = readOnly ?? unreachable ?? autoMerge.unavailable ?? undefined;
     const mergeNowHint = readOnly ?? unreachable ?? status.merge_unavailable ?? undefined;
     const draftHint = readOnly ?? unreachable ?? status.draft_unavailable ?? undefined;
@@ -82,11 +85,11 @@ function menuItems({
         onSelect: () => onMerge(pullRequest),
       },
       {
-        label: autoMerge.enabled ? 'Cancel auto-merge' : 'Merge when ready',
+        label: autoMerging ? 'Cancel auto-merge' : 'Merge when ready',
         icon: <MenuIcon path={MERGE_ICON} />,
         disabled: Boolean(mergeHint),
         hint: mergeHint,
-        onSelect: () => onChange(pullRequest, { auto_merge: !autoMerge.enabled }),
+        onSelect: () => onChange(pullRequest, { auto_merge: !autoMerging }),
       },
       {
         label: status.draft ? 'Ready for review' : 'Convert to draft',
@@ -131,7 +134,8 @@ export function PullRequestItem(props: PullRequestItemProps) {
   const title = pullRequestTitle(pullRequest);
   const name = pullRequestName(pullRequest);
   const merge = mergeReading(pullRequest.status);
-  const autoMerging = pullRequest.status?.state === 'open' && pullRequest.status.auto_merge.enabled;
+  const autoMerge = pullRequest.status?.state === 'open' ? pullRequest.status.auto_merge : null;
+  const autoMerging = Boolean(autoMerge && (autoMerge.enabled || autoMerge.held));
 
   return (
     <li className="chat-change" data-pull-request={pullRequest.id} aria-busy={busy || undefined}>
@@ -166,8 +170,12 @@ export function PullRequestItem(props: PullRequestItemProps) {
               threads={pullRequest.status.threads}
             />
           )}
+          {pullRequest.status && <ZoneReview review={pullRequest.status.review} />}
           {autoMerging && (
-            <span className="chat-change-auto" title={AUTO_MERGE_HINT}>
+            <span
+              className="chat-change-auto"
+              title={autoMerge?.enabled ? AUTO_MERGE_HINT : AUTO_MERGE_HELD_HINT}
+            >
               Auto-merge
             </span>
           )}

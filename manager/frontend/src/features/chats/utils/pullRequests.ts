@@ -1,6 +1,7 @@
 import type {
   ChatPullRequest,
   PullRequestConnection,
+  PullRequestReview,
   PullRequestStatus,
   PullRequestThreads,
 } from '../types';
@@ -12,6 +13,8 @@ export const UNAVAILABLE_HINT = 'GitHub is temporarily unreachable. Try again in
 export const OFFLINE_HINT = 'This chat is offline, so Zone does not ask GitHub about it.';
 export const READ_ONLY_HINT = 'Needs write access to this workspace.';
 export const AUTO_MERGE_HINT = 'GitHub merges it once its checks and reviews pass.';
+export const AUTO_MERGE_HELD_HINT =
+  "Zone merges it once its checks pass and Zone's review of its head finds nothing to change.";
 export const AUTO_FIXING_HINT =
   'A run is working on its branch now, and pushes what it changes when it finishes.';
 
@@ -94,6 +97,66 @@ export function threadsLabel({ comments, threads }: ReviewCounts): string {
     parts.push(`${threads.open} open ${noun}`, `${threads.resolved} resolved`);
   }
   return parts.join(', ');
+}
+
+export type ReviewSignal = 'pending' | 'clean' | 'findings' | 'failed';
+
+export interface ReviewReading {
+  signal: ReviewSignal;
+  /** What the chip says. */
+  text: string;
+  /** What it means, for its tooltip and for assistive technology. */
+  label: string;
+}
+
+function counted(count: number, noun: string): string {
+  return `${count} ${count === 1 ? noun : `${noun}s`}`;
+}
+
+/**
+ * Zone's independent review of a pull request's head, for the chip beside its review threads.
+ * Nothing when the review is off, or a review bot reviewed the head, since the bot's review
+ * stands and the thread chip already shows it.
+ */
+export function reviewReading(review: PullRequestReview | null): ReviewReading | null {
+  if (!review) return null;
+  switch (review.phase) {
+    case 'bot':
+      return null;
+    case 'waiting':
+      return {
+        signal: 'pending',
+        text: 'Reviewing',
+        label: 'Reviewing: Zone reviews this head once a review bot has had its chance to',
+      };
+    case 'reviewing':
+      return {
+        signal: 'pending',
+        text: 'Reviewing',
+        label: 'Reviewing: Zone is reviewing this head',
+      };
+    case 'failed':
+      return {
+        signal: 'failed',
+        text: 'Review failed',
+        label: `Review failed: ${review.reason ?? 'Zone could not review this head'}`,
+      };
+    case 'reviewed': {
+      const found = review.findings.length;
+      if (found > 0) {
+        const text = counted(found, 'finding');
+        return { signal: 'findings', text, label: `Reviewed: ${text}` };
+      }
+      if (review.verdict === 'approve') {
+        return { signal: 'clean', text: 'Reviewed', label: 'Reviewed: no findings' };
+      }
+      return {
+        signal: 'findings',
+        text: 'Changes requested',
+        label: 'Reviewed: changes requested',
+      };
+    }
+  }
 }
 
 export function pullRequestTitle(pullRequest: ChatPullRequest): string {
