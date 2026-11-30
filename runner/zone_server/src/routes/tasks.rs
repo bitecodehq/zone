@@ -14,6 +14,10 @@ use uuid::Uuid;
 use crate::agent::question::{self, Answer, Question};
 use crate::auth::AuthUser;
 use crate::db::{task_access, tasks, workspace_members};
+use crate::routes::policy::asked::Asked;
+use crate::services::policy::Subject;
+use crate::services::route::Route;
+use crate::services::task_relay;
 use crate::state::AppState;
 use crate::workers::titles;
 
@@ -403,17 +407,57 @@ async fn authorize_workspace(
     Err(denied(StatusCode::NOT_FOUND, missing))
 }
 
+async fn find_task(state: &AppState, task_id: Uuid) -> Result<tasks::TaskRow, Box<Response>> {
+    tasks::get_task(state.db(), task_id)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| denied(StatusCode::NOT_FOUND, TASK_NOT_FOUND))
+}
+
 async fn authorize_task(
     state: &AppState,
     auth: &AuthUser,
     task_id: Uuid,
-) -> Result<(), Box<Response>> {
-    let task = tasks::get_task(state.db(), task_id)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(|| denied(StatusCode::NOT_FOUND, TASK_NOT_FOUND))?;
+) -> Result<tasks::TaskRow, Box<Response>> {
+    let task = find_task(state, task_id).await?;
+    authorize_workspace(state, auth, task.workspace_id, TASK_NOT_FOUND).await?;
+    Ok(task)
+}
 
-    authorize_workspace(state, auth, task.workspace_id, TASK_NOT_FOUND).await
+/// A task the caller may change, answering anyone else the way the change itself would, so a
+/// caller who could never make it is not told what the agent policy thinks of it.
+async fn authorize_writer(
+    state: &AppState,
+    auth: &AuthUser,
+    task_id: Uuid,
+) -> Result<tasks::TaskRow, Box<Response>> {
+    let user_id = user_id(auth)?;
+    let task = find_task(state, task_id).await?;
+    let writable = workspace_members::can_write(state.db(), task.workspace_id, user_id)
+        .await
+        .map_err(database_error)?;
+    if !writable {
+        return Err(denied(StatusCode::NOT_FOUND, TASK_NOT_FOUND));
+    }
+    Ok(task)
+}
+
+async fn admitted(
+    state: &AppState,
+    task: &tasks::TaskRow,
+    actor: Uuid,
+    model: Option<&str>,
+) -> Result<(), Box<Response>> {
+    let route = Route::preview_workspace(state, task.workspace_id).await;
+    let Err(denial) = route.precheck(model).await else {
+        return Ok(());
+    };
+    let asked = Asked {
+        workspace: task.workspace_id,
+        actor: Some(actor),
+        subject: Subject::Task(task.id),
+    };
+    Err(Box::new(asked.refuse(state, denial, model).await))
 }
 
 /// Authorize a run and read it in the same transaction.
@@ -527,13 +571,9 @@ pub async fn get(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    if let Err(response) = authorize_task(&state, &auth, id).await {
-        return *response;
-    }
-    match tasks::get_task(state.db(), id).await {
-        Ok(Some(task)) => Json(TaskResponse::from(task)).into_response(),
-        Ok(None) => *denied(StatusCode::NOT_FOUND, TASK_NOT_FOUND),
-        Err(error) => *database_error(error),
+    match authorize_task(&state, &auth, id).await {
+        Ok(task) => Json(TaskResponse::from(task)).into_response(),
+        Err(response) => *response,
     }
 }
 
@@ -561,6 +601,19 @@ pub async fn update(
     };
     if let Err(response) = check_priority(request.priority) {
         return *response;
+    }
+    if let Some(model) = request
+        .model_name
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+    {
+        let admission = match authorize_writer(&state, &auth, id).await {
+            Ok(task) => admitted(&state, &task, user_id, Some(model)).await,
+            Err(response) => Err(response),
+        };
+        if let Err(response) = admission {
+            return *response;
+        }
     }
     match tasks::update_task_authorized(
         state.db(),
@@ -730,13 +783,19 @@ pub async fn create_run(
         Ok(user_id) => user_id,
         Err(response) => return *response,
     };
+    let admission = match authorize_writer(&state, &auth, id).await {
+        Ok(task) => admitted(&state, &task, user_id, task.model_name.as_deref()).await,
+        Err(response) => Err(response),
+    };
+    if let Err(response) = admission {
+        return *response;
+    }
     match tasks::create_task_run_authorized(state.db(), user_id, id).await {
         Ok(tasks::Mutation::Applied(tasks::RunMutation::Created(run))) => {
             let run_id = run.id;
             let task_id = id;
             let state_clone = state.clone();
 
-            // Spawn background task execution
             tokio::spawn(async move {
                 crate::workers::task::execute_task_run(&state_clone, run_id, task_id).await;
             });
@@ -814,10 +873,9 @@ const NOTHING_CHOSEN: &str = "Choose an option for at least one question";
 
 /// POST /api/tasks/runs/:run_id/answers
 ///
-/// The waiter registry is process-local, so this resolves a question only on
-/// the instance running the parked worker; anywhere else the run reads as
-/// waiting and the answer finds nothing to deliver to. The same single-instance
-/// assumption the run socket already documents holds here.
+/// The parked worker may run on another replica, which the answer then reaches
+/// over the cluster bus; with no replica claiming it in time it finds nothing
+/// to deliver to.
 pub async fn answer_run(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -854,7 +912,7 @@ pub async fn answer_run(
         Ok(_) => {}
     }
     let answered = body.answers.len();
-    if !question::answer(run_id, body.answers) {
+    if !task_relay::answer(run_id, body.answers).await {
         return *denied(StatusCode::NOT_FOUND, NOT_FOUND);
     }
     (

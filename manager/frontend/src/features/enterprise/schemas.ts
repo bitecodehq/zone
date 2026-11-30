@@ -1,7 +1,14 @@
 import { z } from 'zod';
 
+export { MemberCapCode } from './MemberCapCode';
+
 export const Edition = {
   Community: 'community',
+  Team: 'team',
+  Enterprise: 'enterprise',
+} as const;
+
+export const Plan = {
   Team: 'team',
   Enterprise: 'enterprise',
 } as const;
@@ -21,9 +28,24 @@ export const LicenseRefusalCode = {
   Lapsed: 'license_lapsed',
 } as const;
 
+export const RenewalMode = {
+  Automatic: 'automatic',
+  Disabled: 'disabled',
+  Manual: 'manual',
+} as const;
+
+export const RenewalOutcome = {
+  Renewed: 'renewed',
+  Current: 'current',
+  Ended: 'ended',
+  Refused: 'refused',
+  Rejected: 'rejected',
+  Unreachable: 'unreachable',
+} as const;
+
 export const EDITIONS = [Edition.Community, Edition.Team, Edition.Enterprise] as const;
 
-export const TIERS = [Edition.Team, Edition.Enterprise] as const;
+export const PLANS = [Plan.Team, Plan.Enterprise] as const;
 
 export const LICENSE_STATUSES = [
   LicenseStatus.Community,
@@ -47,16 +69,31 @@ export const UNVERIFIED_CODES = [
   LicenseRefusalCode.PayloadInvalid,
 ] as const;
 
+export const RENEWAL_MODES = [
+  RenewalMode.Automatic,
+  RenewalMode.Disabled,
+  RenewalMode.Manual,
+] as const;
+
+export const RENEWAL_OUTCOMES = [
+  RenewalOutcome.Renewed,
+  RenewalOutcome.Current,
+  RenewalOutcome.Ended,
+  RenewalOutcome.Refused,
+  RenewalOutcome.Rejected,
+  RenewalOutcome.Unreachable,
+] as const;
+
 export const EditionSchema = z.enum(EDITIONS);
+
+export const PlanSchema = z.enum(PLANS);
 
 export const LicenseStatusSchema = z.enum(LICENSE_STATUSES);
 
-export const TierSchema = z.enum(TIERS);
-
 export const LicenseDetailsSchema = z.object({
   id: z.string(),
+  plan: PlanSchema,
   customer: z.string(),
-  tier: TierSchema,
   seats: z.number().int().positive(),
   issued_at: z.string(),
   expires_at: z.string(),
@@ -70,8 +107,20 @@ export const SeatsSchema = z.object({
   over: z.boolean(),
 });
 
+export const MembersSchema = z.object({
+  active: z.number().int().nonnegative().nullable(),
+  cap: z.number().int().positive().nullable(),
+  over: z.boolean(),
+});
+
 export const UnverifiedSchema = z.object({
   code: z.enum(UNVERIFIED_CODES),
+});
+
+export const RenewalSchema = z.object({
+  mode: z.enum(RENEWAL_MODES),
+  attempted_at: z.string().nullable(),
+  outcome: z.enum(RENEWAL_OUTCOMES).nullable(),
 });
 
 export const LicenseResponseSchema = z.object({
@@ -79,7 +128,9 @@ export const LicenseResponseSchema = z.object({
   status: LicenseStatusSchema,
   license: LicenseDetailsSchema.nullable(),
   seats: SeatsSchema,
+  members: MembersSchema,
   unverified: UnverifiedSchema.nullable(),
+  renewal: RenewalSchema.nullable(),
 });
 
 export const SetLicenseRequestSchema = z.object({

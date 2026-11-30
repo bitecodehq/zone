@@ -7,15 +7,17 @@ use sqlx::{PgConnection, PgPool};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::auth::Permission;
+use crate::db::fleet::claim::Outcome;
+use crate::db::fleet::claimant::Claimant;
+use crate::db::fleet::eligibility::{self, PLACEMENT, UNATTENDED};
+use crate::db::fleet::mode::Mode;
+use crate::db::fleet::shortfall::Shortfall;
 use crate::services::chat::notice;
 use crate::services::github::pull_requests;
 use crate::services::task_progress;
 
-use super::{
-    DbResult,
-    auto_projects::{self, Claim},
-    workspace_members::{self, WorkspaceRole},
-};
+use super::{DbResult, auto_projects, workspace_members};
 
 mod origin;
 
@@ -295,12 +297,18 @@ pub struct TaskRow {
 /// The statuses a run holds while it still owns its lease and its task's
 /// admission slot. A run parked on a question is idle, not finished: it keeps
 /// heartbeating, keeps blocking a second admission, and stays sweepable.
-const ACTIVE_RUN_STATUSES: &str = "('running','waiting')";
+pub(crate) const ACTIVE_RUN_STATUSES: &str = "('running','waiting')";
 
 /// A stopped run whose owner is still alive to tear it down, over
 /// `task_runs` aliased `r`. Its task stays reserved for it until the owner
 /// releases it or its lease lapses, so no second worker shares the branch.
 pub(crate) const DRAINING: &str = "r.status = 'cancelled' AND r.owner IS NOT NULL \
+     AND r.heartbeat_at > NOW() - INTERVAL '60 seconds'";
+
+/// An admitted run no execution has claimed yet, over `task_runs` aliased
+/// `r`. Its admission lapses with its heartbeat, after which the sweeper
+/// fails it.
+pub(crate) const UNCLAIMED: &str = "r.status = 'running' AND r.owner IS NULL \
      AND r.heartbeat_at > NOW() - INTERVAL '60 seconds'";
 
 /// Why the sweeper failed a run, both in the row it writes and in the frame it
@@ -329,8 +337,8 @@ pub struct Execution {
 impl Execution {
     /// Legacy tasks may execute without an actor, but can never publish.
     pub async fn authorized(&self, pool: &PgPool, publication: bool) -> DbResult<bool> {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_runs r ON r.task_id=t.id WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.owner=$3 AND r.triggered_by IS NOT DISTINCT FROM $4 AND r.status IN {ACTIVE_RUN_STATUSES} AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND (NOT $5 OR (t.created_by IS NOT NULL AND $4::uuid IS NOT NULL)) AND (($4::uuid IS NULL AND t.created_by IS NULL) OR EXISTS(SELECT 1 FROM workspace_members m WHERE m.workspace_id=t.workspace_id AND m.user_id=$4 AND m.is_active AND m.role IN ('member','admin','owner'))))")))
-            .bind(self.task).bind(self.run).bind(self.owner).bind(self.actor).bind(publication).fetch_one(pool).await
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_runs r ON r.task_id=t.id WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.owner=$3 AND r.triggered_by IS NOT DISTINCT FROM $4 AND r.status IN {ACTIVE_RUN_STATUSES} AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND (NOT $5 OR (t.created_by IS NOT NULL AND $4::uuid IS NOT NULL)) AND (($4::uuid IS NULL AND t.created_by IS NULL) OR workspace_permits($4, t.workspace_id, $6)))")))
+            .bind(self.task).bind(self.run).bind(self.owner).bind(self.actor).bind(publication).bind(Permission::WorkspaceWrite.name()).fetch_one(pool).await
     }
 }
 
@@ -407,9 +415,9 @@ async fn lock_writer(
     user_id: Uuid,
 ) -> DbResult<bool> {
     Ok(
-        workspace_members::lock_role(connection, workspace_id, user_id)
+        workspace_members::lock_membership(connection, workspace_id, user_id)
             .await?
-            .is_some_and(|role| role >= WorkspaceRole::Member),
+            .is_some_and(|membership| membership.grant.allows(Permission::WorkspaceWrite)),
     )
 }
 
@@ -1531,10 +1539,84 @@ pub(super) async fn create_task_run_in(
     insert_task_run(connection, task_id, actor).await
 }
 
-/// Claim a newly admitted run exactly once, before waiting for capacity.
-pub async fn claim_task_run(pool: &PgPool, run_id: Uuid, owner: Uuid) -> DbResult<bool> {
-    Ok(sqlx::query("UPDATE task_runs SET owner = $2, heartbeat_at = NOW() WHERE id = $1 AND status = 'running' AND owner IS NULL AND heartbeat_at > NOW() - INTERVAL '60 seconds'")
-        .bind(run_id).bind(owner).execute(pool).await?.rows_affected() == 1)
+/// Claim a newly admitted run exactly once, before waiting for capacity, and
+/// record the runner that claimed it.
+///
+/// Under fleet policy the claimant's runner must be its own and one that
+/// unattended work placed in the run's own workspace may run on, and the
+/// runner row is [held](eligibility::hold) until the claim commits: a revoke
+/// either refuses this claim or waits for it and then stops the run it made.
+pub async fn claim_task_run(
+    pool: &PgPool,
+    run_id: Uuid,
+    owner: Uuid,
+    claimant: Claimant,
+) -> DbResult<Outcome> {
+    let mut transaction = pool.begin().await?;
+    let held = eligibility::hold(&mut transaction, claimant).await?;
+    let claimed = held.is_none()
+        && sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE task_runs r \
+         SET owner = $2, runner_id = (SELECT id FROM fleet_runners WHERE id = $3), \
+             heartbeat_at = NOW() \
+         WHERE r.id = $1 AND {UNCLAIMED} \
+           AND (NOT $4 OR EXISTS ( \
+               SELECT 1 FROM {PLACEMENT} JOIN fleet_runners runner ON runner.id = $3 \
+               WHERE t.id = r.task_id AND {UNATTENDED} \
+           ))"
+        )))
+        .bind(run_id)
+        .bind(owner)
+        .bind(claimant.runner)
+        .bind(claimant.enforced)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            == 1;
+    let claim = if claimed {
+        Outcome::Claimed
+    } else {
+        unclaimed(&mut transaction, run_id, claimant, held).await?
+    };
+    transaction.commit().await?;
+    Ok(claim)
+}
+
+/// Why a claim changed nothing: the run is no one's to claim, or it is and
+/// the claimant's runner falls short of it, as `held` already found or as the
+/// runner row says.
+async fn unclaimed(
+    connection: &mut PgConnection,
+    run_id: Uuid,
+    claimant: Claimant,
+    held: Option<Shortfall>,
+) -> DbResult<Outcome> {
+    if !claimant.enforced {
+        return Ok(Outcome::Unavailable);
+    }
+    let workspace: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT t.workspace_id FROM task_runs r JOIN tasks t ON t.id = r.task_id \
+         WHERE r.id = $1 AND {UNCLAIMED}"
+    )))
+    .bind(run_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(workspace) = workspace else {
+        return Ok(Outcome::Unavailable);
+    };
+    let shortfall = match held {
+        Some(held) => Some(held),
+        None => {
+            eligibility::shortfall(
+                connection,
+                claimant.runner,
+                Some(workspace),
+                Mode::Unattended,
+            )
+            .await?
+        }
+    };
+    Ok(shortfall.map_or(Outcome::Unavailable, Outcome::Refused))
 }
 
 /// Refresh only the live lease held by this execution.
@@ -1764,11 +1846,82 @@ pub async fn stop_task_run_authorized(
     {
         return Ok(Mutation::NotFound);
     }
-    let row: Option<TaskRunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("UPDATE task_runs SET status = $2, completed_at = NOW(), error_message = $3, current_phase = NULLIF(current_phase, 'waiting'), pending_question = NULL, pending_wait = NULL, heartbeat_at = CASE WHEN owner IS NOT NULL AND heartbeat_at > NOW() - INTERVAL '60 seconds' THEN NOW() ELSE heartbeat_at END WHERE id = $1 AND status IN {ACTIVE_RUN_STATUSES} RETURNING id, task_id, status, current_phase, progress_percent, started_at, completed_at, error_message, artifacts, triggered_by, pending_question, pending_wait, plan")))
-        .bind(run_id).bind(CANCELLED).bind(STOPPED).fetch_optional(&mut *transaction).await?;
-    let Some(run) = row else {
+    stop_locked(transaction, run_id)
+        .await
+        .map(Mutation::Applied)
+}
+
+pub async fn stop_task_run(pool: &PgPool, run_id: Uuid) -> DbResult<Mutation<Stop>> {
+    let mut transaction = pool.begin().await?;
+    let task_id: Option<Uuid> = sqlx::query_scalar("SELECT task_id FROM task_runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+    let Some(task_id) = task_id else {
+        return Ok(Mutation::NotFound);
+    };
+    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(task_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+    if locked.is_none() {
+        return Ok(Mutation::NotFound);
+    }
+    stop_locked(transaction, run_id)
+        .await
+        .map(Mutation::Applied)
+}
+
+pub async fn live_runs_triggered_by(
+    pool: &PgPool,
+    user_id: Uuid,
+    workspaces: &[Uuid],
+) -> DbResult<Vec<Uuid>> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT r.id FROM task_runs r JOIN tasks t ON t.id = r.task_id \
+         WHERE r.triggered_by = $1 AND t.workspace_id = ANY($2) \
+           AND r.status IN {ACTIVE_RUN_STATUSES} \
+         ORDER BY r.id"
+    )))
+    .bind(user_id)
+    .bind(workspaces)
+    .fetch_all(pool)
+    .await
+}
+
+async fn stop_locked(
+    mut transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+) -> DbResult<Stop> {
+    let Some((run, notice)) = cancel_run(&mut transaction, run_id, STOPPED).await? else {
         transaction.commit().await?;
-        return Ok(Mutation::Applied(Stop::Finished));
+        return Ok(Stop::Finished);
+    };
+    transaction.commit().await?;
+    if let Some(notice) = notice {
+        notice.publish();
+    }
+    task_progress::publish_terminal(run.id, CANCELLED, Some(STOPPED));
+    Ok(Stop::Stopped(Box::new(run)))
+}
+
+/// Cancel a live run with `message` and pause its task, giving the run and
+/// the notice to publish once the caller commits; `None` when the run had
+/// already ended.
+///
+/// The caller must already hold the run's task `FOR UPDATE`, so the task is
+/// locked before the run. A run whose owner is alive keeps its task reserved
+/// under [`DRAINING`], with its lease renewed for the teardown, until that
+/// owner releases it or recovery does once the lease lapses.
+pub(crate) async fn cancel_run(
+    transaction: &mut PgConnection,
+    run_id: Uuid,
+    message: &str,
+) -> DbResult<Option<(TaskRunRow, Option<notice::Notice>)>> {
+    let row: Option<TaskRunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("UPDATE task_runs SET status = $2, completed_at = NOW(), error_message = $3, current_phase = NULLIF(current_phase, 'waiting'), pending_question = NULL, pending_wait = NULL, heartbeat_at = CASE WHEN owner IS NOT NULL AND heartbeat_at > NOW() - INTERVAL '60 seconds' THEN NOW() ELSE heartbeat_at END WHERE id = $1 AND status IN {ACTIVE_RUN_STATUSES} RETURNING id, task_id, status, current_phase, progress_percent, started_at, completed_at, error_message, artifacts, triggered_by, pending_question, pending_wait, plan")))
+        .bind(run_id).bind(CANCELLED).bind(message).fetch_optional(&mut *transaction).await?;
+    let Some(run) = row else {
+        return Ok(None);
     };
     let draining: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 FROM task_runs r WHERE r.id = $1 AND {DRAINING})"
@@ -1778,13 +1931,8 @@ pub async fn stop_task_run_authorized(
     .await?;
     sqlx::query("UPDATE tasks SET status = $3, updated_at = NOW(), active_run_id = CASE WHEN $4 THEN active_run_id END WHERE id = $1 AND active_run_id = $2")
         .bind(run.task_id).bind(run.id).bind(PAUSED).bind(draining).execute(&mut *transaction).await?;
-    let notice = notice::announce_run(&mut transaction, run.id, CANCELLED, Some(STOPPED)).await?;
-    transaction.commit().await?;
-    if let Some(notice) = notice {
-        notice.publish();
-    }
-    task_progress::publish_terminal(run.id, CANCELLED, Some(STOPPED));
-    Ok(Mutation::Applied(Stop::Stopped(Box::new(run))))
+    let notice = notice::announce_run(transaction, run.id, CANCELLED, Some(message)).await?;
+    Ok(Some((run, notice)))
 }
 
 /// Update task run progress
@@ -2021,8 +2169,8 @@ pub async fn update_task_pr(
     branch: &str,
     status: pull_requests::Status,
 ) -> DbResult<bool> {
-    Ok(sqlx::query("UPDATE tasks t SET pr_url=$5, branch_name=$6, pr_status=$7, pr_created_at=NOW(), updated_at=NOW() FROM task_runs r, workspace_members m WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.task_id=t.id AND r.owner=$3 AND r.triggered_by=$4 AND r.status='running' AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND t.created_by IS NOT NULL AND m.workspace_id=t.workspace_id AND m.user_id=$4 AND m.is_active AND m.role IN ('member','admin','owner')")
-        .bind(execution.task).bind(execution.run).bind(execution.owner).bind(execution.actor).bind(url).bind(branch).bind(status.as_str()).execute(pool).await?.rows_affected() == 1)
+    Ok(sqlx::query("UPDATE tasks t SET pr_url=$5, branch_name=$6, pr_status=$7, pr_created_at=NOW(), updated_at=NOW() FROM task_runs r WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.task_id=t.id AND r.owner=$3 AND r.triggered_by=$4 AND r.status='running' AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND t.created_by IS NOT NULL AND workspace_permits($4, t.workspace_id, $8)")
+        .bind(execution.task).bind(execution.run).bind(execution.owner).bind(execution.actor).bind(url).bind(branch).bind(status.as_str()).bind(Permission::WorkspaceWrite.name()).execute(pool).await?.rows_affected() == 1)
 }
 
 /// Record how a task's pull request stands once its reception has been read.
@@ -2043,8 +2191,8 @@ pub async fn update_task_branch(
     execution: &Execution,
     branch: &str,
 ) -> DbResult<bool> {
-    Ok(sqlx::query("UPDATE tasks t SET branch_name=$5, updated_at=NOW() FROM task_runs r, workspace_members m WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.task_id=t.id AND r.owner=$3 AND r.triggered_by=$4 AND r.status='running' AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND t.created_by IS NOT NULL AND m.workspace_id=t.workspace_id AND m.user_id=$4 AND m.is_active AND m.role IN ('member','admin','owner')")
-        .bind(execution.task).bind(execution.run).bind(execution.owner).bind(execution.actor).bind(branch).execute(pool).await?.rows_affected() == 1)
+    Ok(sqlx::query("UPDATE tasks t SET branch_name=$5, updated_at=NOW() FROM task_runs r WHERE t.id=$1 AND t.active_run_id=$2 AND r.id=$2 AND r.task_id=t.id AND r.owner=$3 AND r.triggered_by=$4 AND r.status='running' AND r.heartbeat_at > NOW() - INTERVAL '60 seconds' AND t.created_by IS NOT NULL AND workspace_permits($4, t.workspace_id, $6)")
+        .bind(execution.task).bind(execution.run).bind(execution.owner).bind(execution.actor).bind(branch).bind(Permission::WorkspaceWrite.name()).execute(pool).await?.rows_affected() == 1)
 }
 
 /// Insert a task inside a caller's transaction, for a write that makes several
@@ -2108,7 +2256,7 @@ pub async fn create_unattended_task_run(
     pool: &PgPool,
     task_id: Uuid,
     actor: Uuid,
-    claim: Option<Claim>,
+    claim: Option<auto_projects::Claim>,
 ) -> DbResult<Unattended> {
     let mut transaction = pool.begin().await?;
     // Membership before the task lock, as every user-triggered admission
@@ -2229,6 +2377,8 @@ pub async fn mark_pr_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Scope;
+    use crate::db::testing::Tenant;
 
     #[test]
     fn a_placeholder_is_the_first_line_of_the_description_cut_on_a_word() {
@@ -2271,5 +2421,70 @@ mod tests {
             "[ ] Rotate the keys"
         );
         assert_eq!(placeholder_title("* Rotate the keys"), "Rotate the keys");
+    }
+
+    /// The run's publication checks follow the actor's custom role: a viewer
+    /// holding `workspace:write` publishes, and the same actor narrowed to the
+    /// base permission is fenced out.
+    #[tokio::test]
+    async fn a_custom_writer_publishes_until_its_role_stops_granting_write() {
+        let tenant = Tenant::new().await;
+        let actor = tenant.workspace_holder(&[Permission::WorkspaceWrite]).await;
+        let task = create_task_as(
+            &tenant.pool,
+            tenant.workspace,
+            &[],
+            "Publication",
+            "Held by a role",
+            None,
+            None,
+            true,
+            None,
+            Some(actor),
+        )
+        .await
+        .expect("a task");
+        let run = create_task_run_as(&tenant.pool, task.id, Some(actor))
+            .await
+            .expect("a run");
+        let owner = Uuid::new_v4();
+        let claimed = claim_task_run(&tenant.pool, run.id, owner, Claimant::UNENFORCED)
+            .await
+            .expect("the claim")
+            .claimed();
+        let execution = Execution {
+            task: task.id,
+            run: run.id,
+            owner,
+            actor: Some(actor),
+        };
+        let pool = &tenant.pool;
+        let publish = |branch: &'static str| async move {
+            (
+                execution.authorized(pool, false).await.expect("the check"),
+                execution.authorized(pool, true).await.expect("the check"),
+                update_task_branch(pool, &execution, branch)
+                    .await
+                    .expect("the branch"),
+                update_task_pr(pool, &execution, "url", branch, pull_requests::Status::Open)
+                    .await
+                    .expect("the pull request"),
+            )
+        };
+
+        let writing = publish("written").await;
+        let reading = tenant.custom_role(Scope::Workspace, &[]).await;
+        tenant.hold_workspace_role(actor, reading).await;
+        let narrowed = publish("narrowed").await;
+        let stored = get_task(&tenant.pool, task.id).await.expect("the task");
+        tenant.cleanup().await;
+
+        assert!(claimed, "the run was not claimed");
+        assert_eq!(writing, (true, true, true, true));
+        assert_eq!(narrowed, (false, false, false, false));
+        assert_eq!(
+            stored.and_then(|task| task.branch_name).as_deref(),
+            Some("written")
+        );
     }
 }

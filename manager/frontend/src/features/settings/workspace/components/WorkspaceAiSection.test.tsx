@@ -1,11 +1,22 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import fixture from '../../../../../../../runner/zone_server/tests/fixtures/agents.json';
 import { ApiError } from '../../../../api/ApiError';
 import { clientModule } from '../../../../test/client';
-import { chooseSelect, selectOptionValues } from '../../../../test/select';
+import {
+  chooseSelect,
+  openSelect,
+  optionDescription,
+  selectOptionValues,
+} from '../../../../test/select';
+import {
+  ACTIVE_WORKSPACE_OVERRIDDEN,
+  COMMUNITY_WORKSPACE,
+} from '../../../enterprise/policy/fixtures';
+import { Permission } from '../../../enterprise/roles/schemas';
 import type { OrgRole } from '../../organization/types';
 import type { AiSettings, WorkspaceAiSettings } from '../types';
 
@@ -28,6 +39,21 @@ const agentsApi = {
 };
 
 mock.module('../../../../api/agents', () => ({ agentsApi }));
+
+const policyApi = {
+  organization: mock(),
+  updateOrganization: mock(),
+  workspace: mock(),
+  updateWorkspace: mock(),
+};
+
+mock.module('../../../enterprise/policy/api', () => ({ policyApi }));
+
+const queries = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+
+function Providers({ children }: { children: ReactNode }) {
+  return <QueryClientProvider client={queries}>{children}</QueryClientProvider>;
+}
 
 mock.module('../../../models', () => ({
   useModels: () => ({
@@ -63,11 +89,16 @@ const organization = {
   updated_at: '2024-01-01T00:00:00Z',
 };
 let organizationRole: OrgRole | undefined;
+let organizationPermissions: readonly string[] | undefined;
 let resolvingRole = false;
 
 mock.module('../../../../shared/context/WorkspaceContext', () => ({
   useWorkspace: () => ({
-    currentOrganization: { ...organization, role: organizationRole },
+    currentOrganization: {
+      ...organization,
+      role: organizationRole,
+      permissions: organizationPermissions,
+    },
     resolvingRole,
     currentWorkspace: {
       id: WORKSPACE_ID,
@@ -177,7 +208,8 @@ async function renderSection(
     <WorkspaceAiSection
       editable={props.editable ?? true}
       organizationDefaultsPath={props.organizationDefaultsPath}
-    />
+    />,
+    { wrapper: Providers }
   );
   await screen.findByRole('group', { name: 'Provider' });
   return user;
@@ -187,12 +219,56 @@ describe('WorkspaceAiSection', () => {
   beforeEach(() => {
     mock.clearAllMocks();
     organizationRole = undefined;
+    organizationPermissions = undefined;
     resolvingRole = false;
     agentsApi.list.mockResolvedValue(fixture.agents);
     mockClient.getWorkspaceAiSettings.mockResolvedValue(overridden);
     mockClient.getEffectiveAiSettings.mockResolvedValue(organizationSettings);
     mockClient.updateWorkspaceAiSettings.mockResolvedValue(overridden);
     mockClient.resetWorkspaceAiSettings.mockResolvedValue(inherited);
+    queries.clear();
+    policyApi.workspace.mockResolvedValue(COMMUNITY_WORKSPACE);
+  });
+
+  describe('agent policy', () => {
+    function option(name: string): HTMLElement {
+      return screen.getByRole('option', { name });
+    }
+
+    it('disables the providers and agents the effective policy denies, with the reason', async () => {
+      policyApi.workspace.mockResolvedValue(ACTIVE_WORKSPACE_OVERRIDDEN);
+      const user = await renderSection();
+      await waitFor(() =>
+        expect(policyApi.workspace).toHaveBeenCalledWith(ORGANIZATION_ID, WORKSPACE_ID)
+      );
+      await user.click(screen.getByRole('button', { name: 'Edit Provider' }));
+      await screen.findByLabelText('AI Provider');
+
+      await waitFor(() => {
+        openSelect('AI Provider');
+        expect(option('Anthropic')).toHaveAttribute('data-disabled');
+      });
+      expect(optionDescription(option('Anthropic'))).toBe(
+        "Your organization's policy doesn't allow Anthropic API in this workspace."
+      );
+      expect(option('OpenAI')).toHaveAttribute('data-disabled');
+      expect(option('Codex (ChatGPT subscription)')).toHaveAttribute('data-disabled');
+      expect(option('Claude Code (Claude subscription)')).not.toHaveAttribute('data-disabled');
+      expect(option('Self-Hosted (Ollama via LiteLLM)')).not.toHaveAttribute('data-disabled');
+      expect(option('AWS Bedrock')).not.toHaveAttribute('data-disabled');
+    });
+
+    it('leaves every provider open when the policy is not enforced', async () => {
+      const user = await renderSection();
+      await waitFor(() => expect(policyApi.workspace).toHaveBeenCalled());
+      await user.click(screen.getByRole('button', { name: 'Edit Provider' }));
+      await screen.findByLabelText('AI Provider');
+
+      openSelect('AI Provider');
+      for (const element of screen.getAllByRole('option')) {
+        expect(element).not.toHaveAttribute('data-disabled');
+      }
+    });
   });
 
   it('heads the section and says each field follows the organization', async () => {
@@ -723,7 +799,7 @@ describe('WorkspaceAiSection', () => {
 
   it('shows the reason the server refused the reset', async () => {
     const message =
-      'Failed to reset workspace AI settings: Only workspace admins can change AI settings';
+      'Failed to reset workspace AI settings: This needs the workspace_ai_settings:update permission in this workspace.';
     mockClient.resetWorkspaceAiSettings.mockRejectedValue(new ApiError(message, 403));
     const user = await renderSection();
 
@@ -737,12 +813,12 @@ describe('WorkspaceAiSection', () => {
     await renderSection({ editable: false });
 
     expect(screen.queryAllByRole('button')).toHaveLength(0);
-    expect(screen.getByText('Only workspace admins can change AI settings.')).toBeInTheDocument();
+    expect(screen.getByText("Your role can't change AI settings.")).toBeInTheDocument();
     expect(within(row('Fast Model')).getByText('llama3.1:8b')).toBeInTheDocument();
   });
 
   it('links to the organization defaults only when given the path', async () => {
-    const { unmount } = render(<WorkspaceAiSection editable />);
+    const { unmount } = render(<WorkspaceAiSection editable />, { wrapper: Providers });
     await screen.findByRole('group', { name: 'Provider' });
     expect(screen.queryByRole('link', { name: 'Edit organization defaults' })).toBeNull();
     unmount();
@@ -803,9 +879,26 @@ describe('WorkspaceAiSection', () => {
 
       const panel = (await screen.findByText('Codex sign-in')).closest('section');
       expect(panel).not.toBeNull();
-      expect(await screen.findByText('Ask an organization admin to sign in.')).toBeInTheDocument();
+      expect(
+        await screen.findByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeInTheDocument();
       expect(panel?.querySelectorAll('button')).toHaveLength(0);
       expect(screen.queryByText('ABCD-EFGHI')).toBeNull();
+    });
+
+    it('lets a holder of agent_logins:update sign in whatever their rank', async () => {
+      organizationRole = 'member';
+      organizationPermissions = [Permission.OrganizationRead, Permission.AgentLoginsUpdate];
+      agentsApi.list.mockResolvedValue([
+        fixture.agents[0],
+        { ...fixture.agents[1], state: 'signed_out', pending: null },
+      ]);
+      mockClient.getWorkspaceAiSettings.mockResolvedValue(codexOnly);
+      const user = await renderSection();
+
+      await user.click(screen.getByRole('button', { name: 'Edit Provider' }));
+
+      expect(await screen.findByRole('button', { name: 'Sign in with ChatGPT' })).toBeEnabled();
     });
 
     describe('after the provider changes', () => {
@@ -911,18 +1004,22 @@ describe('WorkspaceAiSection', () => {
         fixture.agents[1],
       ]);
       const user = userEvent.setup();
-      const { rerender } = render(<WorkspaceAiSection editable />);
+      const { rerender } = render(<WorkspaceAiSection editable />, { wrapper: Providers });
       await user.click(await screen.findByRole('button', { name: 'Edit Provider' }));
 
       const panel = await screen.findByRole('region', { name: 'Claude Code sign-in' });
       expect(await within(panel).findByText('Not signed in')).toBeInTheDocument();
       expect(within(panel).queryAllByRole('button')).toHaveLength(0);
-      expect(within(panel).queryByText('Ask an organization admin to sign in.')).toBeNull();
+      expect(
+        within(panel).queryByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeNull();
 
       resolvingRole = false;
       rerender(<WorkspaceAiSection editable />);
 
-      expect(within(panel).getByText('Ask an organization admin to sign in.')).toBeInTheDocument();
+      expect(
+        within(panel).getByText("Your role can't sign agents in. Ask someone whose role can.")
+      ).toBeInTheDocument();
       expect(within(panel).queryAllByRole('button')).toHaveLength(0);
     });
 

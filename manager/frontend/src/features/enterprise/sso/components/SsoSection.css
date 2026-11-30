@@ -1,0 +1,289 @@
+.sso-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-4);
+  min-width: 0;
+}
+
+.sso-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-3);
+  min-width: 0;
+}
+
+.sso-card-title {
+  margin: 0;
+  font-size: var(--ui-text-sm);
+  font-weight: 600;
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-primary);
+}
+
+.sso-hint,
+.sso-notice p,
+.sso-lapsed p,
+.sso-dialog p {
+  margin: 0;
+  font-size: var(--ui-text-sm);
+  line-height: var(--ui-leading-normal);
+}
+
+.sso-hint {
+  color: var(--ui-text-muted);
+}
+
+.sso-notice,
+.sso-lapsed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--ui-space-3);
+  min-width: 0;
+}
+
+.sso-notice p {
+  color: var(--ui-text-secondary);
+}
+
+.sso-redirect,
+.sso-service-provider,
+.sso-providers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-3);
+  min-width: 0;
+}
+
+.sso-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.sso-copy-label {
+  font-size: var(--ui-text-xs);
+  font-weight: 500;
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-secondary);
+}
+
+.sso-copy-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-3);
+  min-width: 0;
+}
+
+.sso-copy-value {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-text-sm);
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.sso-provider-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sso-provider {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--ui-space-3);
+  padding: var(--ui-space-3) 0;
+  min-width: 0;
+}
+
+.sso-provider + .sso-provider {
+  border-top: 1px solid var(--ui-border);
+}
+
+.sso-provider:first-child {
+  padding-top: 0;
+}
+
+.sso-provider:last-child {
+  padding-bottom: 0;
+}
+
+.sso-provider-identity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.sso-provider-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+  min-width: 0;
+}
+
+.sso-provider-name {
+  min-width: 0;
+  font-size: var(--ui-text-sm);
+  font-weight: 600;
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.sso-provider-issuer {
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-text-xs);
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sso-provider-meta {
+  font-size: var(--ui-text-xs);
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.sso-provider-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.sso-provider-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-field-gap);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sso-choice {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sso-choice-legend {
+  padding: 0;
+  margin-bottom: var(--ui-label-gap);
+}
+
+.sso-choice-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-2) var(--ui-space-4);
+  min-width: 0;
+}
+
+.sso-choice-option {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  min-width: 0;
+  font-size: var(--ui-text-sm);
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-primary);
+  cursor: pointer;
+}
+
+.sso-choice-option input[type='radio'] {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--ui-accent);
+  cursor: pointer;
+}
+
+.sso-choice-option:has(input:disabled),
+.sso-choice-option:has(input:disabled) input[type='radio'] {
+  cursor: not-allowed;
+}
+
+.sso-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2);
+  min-width: 0;
+  margin: 0;
+}
+
+.sso-fact {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-0-5);
+  min-width: 0;
+}
+
+.sso-fact dt {
+  font-size: var(--ui-text-xs);
+  font-weight: 500;
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-secondary);
+}
+
+.sso-fact dd {
+  margin: 0;
+  font-size: var(--ui-text-sm);
+  line-height: var(--ui-leading-normal);
+  color: var(--ui-text-primary);
+}
+
+.sso-fact-value,
+.sso-metadata-xml {
+  font-family: var(--ui-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.sso-fact-value {
+  font-size: var(--ui-text-xs);
+}
+
+.sso-fact-value + .sso-fact-value {
+  margin-top: var(--ui-space-1);
+}
+
+.sso-metadata-xml {
+  min-width: 0;
+  font-size: var(--ui-text-xs);
+}
+
+.sso-provider-form .sso-notice {
+  margin-top: var(--ui-space-4);
+}
+
+.sso-dialog p {
+  color: var(--ui-text-primary);
+}
+
+.sso-dialog .modal-actions {
+  margin-top: var(--ui-space-4);
+}
+
+@media (max-width: 768px) {
+  .sso-card-header,
+  .sso-copy-row {
+    flex-wrap: wrap;
+  }
+
+  .sso-provider {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sso-provider-actions {
+    margin-inline-start: calc(-1 * var(--ui-space-2-5));
+  }
+}

@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["zone_runner", "zone_core", "zone_enterprise", "zone_routing", "zone_server", "zone_cli", "zone_installer", "zone_context", "zone_desktop"]
-default-members = ["zone_runner", "zone_core", "zone_enterprise", "zone_routing", "zone_server", "zone_cli", "zone_installer", "zone_context"]
+members = ["zone_runner", "zone_core", "zone_enterprise", "zone_license", "zone_routing", "zone_server", "zone_cli", "zone_installer", "zone_context", "zone_desktop"]
+default-members = ["zone_runner", "zone_core", "zone_enterprise", "zone_license", "zone_routing", "zone_server", "zone_cli", "zone_installer", "zone_context"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/zone-dev/zone"
+repository = "https://github.com/bitecodehq/zone"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
@@ -53,11 +53,12 @@ abnegate-vcs = "0.2.3"
 # Server dependencies
 axum = { version = "=0.8.9", features = ["ws", "macros", "multipart"] }
 sqlx = { version = "=0.9.0", features = ["postgres", "runtime-tokio", "uuid", "chrono", "ipnetwork", "bigdecimal", "macros"] }
-redis = { version = "=1.6.0", features = ["tokio-comp"] }
+redis = { version = "=1.6.0", features = ["tokio-comp", "connection-manager", "tokio-rustls-comp"] }
 jsonwebtoken = { version = "=11.0.0", features = ["aws_lc_rs"] }
 argon2 = "=0.6.0"
 tower = "=0.5.3"
 tower-http = { version = "=0.7.1", features = ["cors", "trace", "fs"] }
+ipnet = "=2.12.1"
 rand = "=0.10.2"
 getrandom = "=0.3.4"
 metrics = "=0.24.6"

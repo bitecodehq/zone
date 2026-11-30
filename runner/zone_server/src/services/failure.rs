@@ -306,14 +306,7 @@ mod tests {
             assert_eq!(unreachable(answered), None, "{answered}");
         }
     }
-}
 
-#[cfg(test)]
-mod resumable_tests {
-    use super::*;
-
-    /// What a connection that broke under a running turn says. None of it is about the turn,
-    /// so the turn is worth going on with.
     #[test]
     fn a_stream_that_broke_under_a_turn_is_worth_going_on_from() {
         for broken in [
@@ -329,8 +322,6 @@ mod resumable_tests {
         }
     }
 
-    /// What the provider says about the request itself. Meeting it again spends the reader's
-    /// wait on the same answer.
     #[test]
     fn a_failure_the_request_itself_earned_is_not_resumed() {
         for answered in [
@@ -344,8 +335,6 @@ mod resumable_tests {
         }
     }
 
-    /// A rate limit is recoverable, but not by going on at once: it is the one failure a chat
-    /// turn hands to its reader rather than sitting on.
     #[test]
     fn a_rate_limit_is_not_resumed_however_recoverable_it_is() {
         assert_eq!(

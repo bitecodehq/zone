@@ -3165,8 +3165,6 @@ async fn test_chat_stream_error_saves_partial_reply_before_one_terminal() {
         "content":"partial reply",
         "images":[{"image_url":{"url":attachment},"index":0,"type":"image_url"}]
     },"finish_reason":null}]});
-    // One broken stream is resumed; a provider that breaks every time is the provider saying
-    // something, and the turn stops and says it to the reader.
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
@@ -3246,8 +3244,6 @@ async fn test_chat_stream_error_saves_partial_reply_before_one_terminal() {
     );
 }
 
-/// One broken connection used to end every turn running on it at once, each losing whatever it
-/// had been doing. A stream that breaks now costs the turn a pause.
 #[tokio::test]
 async fn test_chat_stream_error_resumes_the_turn_instead_of_ending_it() {
     let provider = MockServer::start().await;
@@ -3346,6 +3342,98 @@ async fn test_chat_stream_error_resumes_the_turn_instead_of_ending_it() {
         !content.contains("[Response interrupted"),
         "a turn that finished must not be marked as interrupted: {content}"
     );
+}
+
+#[tokio::test]
+async fn test_chat_stream_error_does_not_resume_a_turn_whose_lease_was_taken() {
+    let provider = MockServer::start().await;
+    let half =
+        json!({"choices":[{"index":0,"delta":{"content":"half an answer"},"finish_reason":null}]});
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {half}\n\ndata: invalid-json\n\n")),
+        )
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let mut config = test_config();
+    config.litellm_host = provider.uri();
+    let pool = create_test_pool().await;
+    let (client, token, chat_id, mut socket) = image_socket_with_pool(config, pool.clone()).await;
+    client
+        .put_json_auth(
+            &format!("/api/chats/{chat_id}"),
+            &json!({"agent_enabled":false}),
+            &token,
+        )
+        .await
+        .assert_status(axum::http::StatusCode::OK);
+    let chat = uuid::Uuid::parse_str(&chat_id).unwrap();
+    let workspace: uuid::Uuid = sqlx::query_scalar("SELECT workspace_id FROM chats WHERE id = $1")
+        .bind(chat)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"send","content":"Hello"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let frame = next_frame(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("the turn tells the reader it is resuming");
+        if frame["type"] == "status"
+            && frame["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("picking the answer up"))
+        {
+            break;
+        }
+        assert_ne!(frame["type"], "message_end", "{frame}");
+    }
+    sqlx::query(
+        "UPDATE chat_leases SET expires_at = clock_timestamp() - interval '1 second' WHERE chat_id = $1",
+    )
+    .bind(chat)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = zone_server::db::context::Store::new(pool.clone(), chat, Some(workspace))
+        .claiming(zone_server::db::fleet::claimant::Claimant::UNENFORCED);
+    let replacement = store
+        .acquire(uuid::Uuid::new_v4(), Duration::from_secs(30))
+        .await
+        .expect("the test takes the chat's lease while the turn waits to resume");
+
+    let terminal = loop {
+        let frame = next_frame(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("a turn whose lease was taken still ends");
+        match frame["type"].as_str() {
+            Some("error" | "cancelled") => break frame,
+            Some("message_end") if !frame["error"].is_null() => break frame,
+            Some("message_end") => {
+                panic!("a fenced turn must not finish as if it held the chat: {frame}")
+            }
+            _ => {}
+        }
+    };
+    let said = terminal["message"]
+        .as_str()
+        .or_else(|| terminal["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        said.contains("ownership"),
+        "the reader is told the chat moved, not that the model failed: {terminal}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    provider.verify().await;
+    store.release(&replacement).await.unwrap();
 }
 
 #[tokio::test]

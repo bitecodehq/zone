@@ -1,11 +1,15 @@
 //! Persistent reminder dispatch. Database locks coordinate all server instances.
 use crate::db::DbResult;
+use crate::db::fleet::claimant::Claimant;
 use crate::db::reminders;
 use crate::db::reminders::Delivered;
 use crate::db::reminders::Observation;
 use crate::db::reminders::PendingTurn;
 use crate::db::reminders::Sweep;
+use crate::services::fleet;
 use crate::state::AppState;
+use crate::ws::chat::Audience;
+use crate::ws::chat::Sent;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -28,6 +32,16 @@ const LEASE: Duration = Duration::from_secs(5 * 60);
 /// How often a running turn renews its claim. Ten renewals fit in one lease,
 /// so a slow or failed round trip to the database does not cost the claim.
 const RENEWAL: Duration = Duration::from_secs(30);
+
+/// Logged when fleet policy refuses this runner a claimed firing's chat.
+const REFUSED: &str = "Fleet policy refused this runner the reminder's chat";
+
+/// Logged when a claimed firing is given back because this replica is shutting down.
+const DRAINING: &str = "This replica is shutting down";
+
+/// Logged when a claimed firing is given back because another replica serves its chat or
+/// another turn holds its lease.
+const DEFERRED: &str = "Another turn holds the reminder's chat";
 
 /// Stops a turn's renewals when the turn is over, however it ended -- a turn
 /// that panicked must not leave its claim renewed for ever, or its firing is
@@ -182,9 +196,12 @@ fn watching(prompt: &str, baseline: Option<&str>) -> String {
     )
 }
 
-/// Runs one claimed firing's turn in its chat, keeping the claim for as long as
-/// the turn runs, and marks it done.
-pub async fn run(state: &AppState, turn: PendingTurn, lease: Lease) {
+/// Runs one claimed firing's turn in its chat, keeping the claim as `claimant`
+/// for as long as the turn runs, and marks it done. A turn fleet policy refuses
+/// the chat, one this replica's shutdown stops or keeps from starting, and one
+/// deferred because another replica or turn holds the chat, gives the claim back
+/// without counting the attempt, and the firing stays owed for the next sweep.
+pub async fn run(state: &AppState, turn: PendingTurn, lease: Lease, claimant: Claimant) {
     // A watch is the same turn with the last firing's answer composed in. Read
     // here rather than at claim time so two firings that queued up behind a
     // restart are compared against each other, not both against the one
@@ -209,15 +226,21 @@ pub async fn run(state: &AppState, turn: PendingTurn, lease: Lease) {
         Some(last) => watching(&turn.prompt, last.as_deref()),
         None => turn.prompt.clone(),
     };
+    if state.drain().is_draining() {
+        give_back(state, &turn, DRAINING).await;
+        return;
+    }
     let pool = state.db().clone();
     let (id, attempts, chat_id) = (turn.id, turn.attempts, turn.chat_id);
     let message_id = Uuid::new_v4();
-    let (_, claim) = renewing(
+    let (sent, claim) = renewing(
         turn.reminder_id,
         lease.renewal,
         move || {
             let pool = pool.clone();
-            async move { reminders::renew_turn(&pool, id, attempts, lease.duration).await }
+            async move {
+                reminders::renew_turn(&pool, id, attempts, lease.duration, claimant).await
+            }
         },
         move || crate::ws::chat::cancel_turn(chat_id, message_id),
         crate::ws::chat::run_turn_as(
@@ -234,9 +257,25 @@ pub async fn run(state: &AppState, turn: PendingTurn, lease: Lease) {
                 "reminder_id": turn.reminder_id,
                 "actor_id": turn.user_id,
             })),
+            Audience::Owed,
         ),
     )
     .await;
+    match sent {
+        Sent::Refused => {
+            give_back(state, &turn, REFUSED).await;
+            return;
+        }
+        Sent::Stopped => {
+            give_back(state, &turn, DRAINING).await;
+            return;
+        }
+        Sent::Deferred => {
+            give_back(state, &turn, DEFERRED).await;
+            return;
+        }
+        Sent::Saved | Sent::Unsaved => {}
+    }
     // A turn stopped for losing its claim may not have delivered its firing:
     // whichever claim takes the firing next runs it, so it stays owed and its
     // reading, if it had one, is not this turn's to keep.
@@ -286,6 +325,26 @@ pub async fn run(state: &AppState, turn: PendingTurn, lease: Lease) {
     }
 }
 
+/// Gives a claimed firing back unrun, still owed and with no attempt counted.
+async fn give_back(state: &AppState, turn: &PendingTurn, why: &str) {
+    match reminders::release_turn(state.db(), turn.id, turn.attempts).await {
+        Ok(_) => tracing::info!(
+            reminder_id = %turn.reminder_id,
+            "{why}; the reminder's firing stays owed"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            reminder_id = %turn.reminder_id,
+            "{why}, and the reminder's claim could not be given back; it will be offered again \
+             once the claim expires"
+        ),
+    }
+}
+
+/// Delivers due reminders and runs the turns they owe until this replica
+/// starts draining, from when it takes no more: a replica that stays up does.
+/// Each turn runs as background work, so a shutdown waits for a stopped turn
+/// to give its firing back.
 pub fn spawn(state: AppState, sweep: Sweep) -> tokio::task::JoinHandle<()> {
     let lease = Lease::default();
     tokio::spawn(async move {
@@ -293,6 +352,10 @@ pub fn spawn(state: AppState, sweep: Sweep) -> tokio::task::JoinHandle<()> {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            if state.drain().is_draining() {
+                tracing::info!("Reminder dispatch stopped; this replica is shutting down");
+                return;
+            }
             // Every reminder whose time has come is claimed first. A claim
             // stores a message, or writes down a turn that is still owed, and
             // either way the schedule moves on within the same transaction.
@@ -308,41 +371,83 @@ pub fn spawn(state: AppState, sweep: Sweep) -> tokio::task::JoinHandle<()> {
             }
             // Then whatever the claims left owing, which is also where a turn
             // abandoned by a restart is picked back up.
-            loop {
-                match reminders::claim_turn(state.db(), sweep, lease.duration).await {
-                    Ok(None) => break,
-                    Ok(Some(turn)) => {
-                        // Spawned rather than awaited: a generation takes as
-                        // long as a model takes, and the dispatch tick is what
-                        // every other due reminder is waiting on. The chat's
-                        // own semaphore already serialises this turn against
-                        // anything the person is typing there.
-                        let state = state.clone();
-                        tokio::spawn(async move { run(&state, turn, lease).await });
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "Reminder turn claim failed; retrying next interval");
-                        break;
-                    }
-                }
-            }
+            let claimant = fleet::claimant(&state).await;
+            claim_owed(&state, sweep, lease, claimant, |turn| {
+                // Spawned rather than awaited: a generation takes as long as a
+                // model takes, and the dispatch tick is what every other due
+                // reminder is waiting on. The chat's own semaphore already
+                // serialises this turn against anything the person is typing
+                // there.
+                let state = state.clone();
+                let background = state.background().clone();
+                background.spawn(async move { run(&state, turn, lease, claimant).await });
+                std::future::ready(())
+            })
+            .await;
         }
     })
+}
+
+/// Claims each firing still owed a turn and hands it to `launch`, until none
+/// is left or this replica starts draining. Each firing is claimed once a
+/// sweep: one given back because its chat is busy waits for the next.
+async fn claim_owed<Launch, Launched>(
+    state: &AppState,
+    sweep: Sweep,
+    lease: Lease,
+    claimant: Claimant,
+    mut launch: Launch,
+) where
+    Launch: FnMut(PendingTurn) -> Launched,
+    Launched: Future<Output = ()>,
+{
+    let mut claimed = Vec::new();
+    while !state.drain().is_draining() {
+        match reminders::claim_turn_except(state.db(), sweep, lease.duration, claimant, &claimed)
+            .await
+        {
+            Ok(None) => break,
+            Ok(Some(turn)) => {
+                claimed.push(turn.id);
+                launch(turn).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Reminder turn claim failed; retrying next interval");
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Claim;
     use super::LEASE;
+    use super::Lease;
     use super::RENEWAL;
+    use super::claim_owed;
     use super::renewing;
+    use super::run;
     use super::watching;
     use crate::db::DbResult;
+    use crate::db::fleet::{policy, revocation};
+    use crate::db::organization_members::OrgRole;
+    use crate::db::reminders;
+    use crate::db::reminders::Sweep;
+    use crate::db::workspace_members::WorkspaceRole;
+    use crate::services::fleet;
+    use crate::services::fleet::tests::Server;
+    use sqlx::PgPool;
     use std::future::Ready;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
     use uuid::Uuid;
+    use zone_enterprise::Plan;
+
+    /// How long one sweep of owed firings may take.
+    const SWEEP: Duration = Duration::from_secs(10);
 
     fn counting(
         outcome: fn(u32) -> DbResult<bool>,
@@ -511,5 +616,258 @@ mod tests {
             !later.contains("first firing"),
             "a firing with a reading behind it is not told it is the first: {later}"
         );
+    }
+
+    /// A runner revoked between claiming a firing and taking its chat leaves
+    /// the firing owed, gives the claim back and spends none of its attempts,
+    /// so a fleet that keeps refusing can't exhaust them.
+    #[tokio::test]
+    async fn a_turn_refused_its_chat_stays_owed_without_an_attempt() {
+        let server = Server::new(Some(Plan::Enterprise)).await;
+        let pool = server.database.pool.clone();
+        let (workspace, user, chat) = member_chat(&pool).await;
+        owed_turn(&pool, workspace, user, chat).await;
+        let claimant = fleet::claimant(&server.state).await;
+        let runner = claimant.runner.expect("the server registers to claim");
+        let turn = reminders::claim_turn(&pool, Sweep::All, LEASE, claimant)
+            .await
+            .expect("the claim")
+            .expect("an active runner claims the turn");
+        let mut transaction = pool.begin().await.unwrap();
+        policy::lock(&mut transaction).await.unwrap();
+        revocation::revoke(&mut transaction, runner, None)
+            .await
+            .unwrap()
+            .expect("the runner exists")
+            .publish();
+        transaction.commit().await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(&server.state, turn.clone(), Lease::default(), claimant),
+        )
+        .await
+        .expect("the refused turn ends");
+        let owed: Option<(i32, bool)> = sqlx::query_as(
+            "SELECT attempts, claimed_at IS NOT NULL FROM reminder_turns WHERE id = $1",
+        )
+        .bind(turn.id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE chat_id = $1")
+            .bind(chat)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        server.remove().await;
+
+        assert_eq!(turn.attempts, 1);
+        assert_eq!(
+            owed,
+            Some((0, false)),
+            "the refused firing is owed again with no attempt counted"
+        );
+        assert_eq!(messages, 0, "nothing reached the chat");
+    }
+
+    /// A replica that starts draining after claiming a firing gives it back
+    /// unrun and spends none of its attempts, so a replica that stays up runs
+    /// it at once rather than after the claim's lease runs out.
+    #[tokio::test]
+    async fn a_draining_replica_gives_a_claimed_turn_back_without_running_it() {
+        let server = Server::new(Some(Plan::Enterprise)).await;
+        let pool = server.database.pool.clone();
+        let (workspace, user, chat) = member_chat(&pool).await;
+        let turn = owed_turn(&pool, workspace, user, chat).await;
+        let claimant = fleet::claimant(&server.state).await;
+        let claimed = reminders::claim_turn(&pool, Sweep::All, LEASE, claimant)
+            .await
+            .expect("the claim")
+            .expect("an active runner claims the turn");
+        assert_eq!(claimed.id, turn);
+        server.state.drain().begin();
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(&server.state, claimed.clone(), Lease::default(), claimant),
+        )
+        .await
+        .expect("the turn is given back");
+        let owed: Option<(i32, bool)> = sqlx::query_as(
+            "SELECT attempts, claimed_at IS NOT NULL FROM reminder_turns WHERE id = $1",
+        )
+        .bind(turn)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE chat_id = $1")
+            .bind(chat)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        server.remove().await;
+
+        assert_eq!(
+            owed,
+            Some((0, false)),
+            "the firing is owed again, unclaimed and with no attempt counted"
+        );
+        assert_eq!(messages, 0, "nothing reached the chat");
+    }
+
+    /// A firing given back because another turn holds its chat is not claimed
+    /// again in the sweep that gave it back, however quickly it was given
+    /// back, and the next sweep offers it again once the chat is free, still
+    /// owed and with no attempt spent.
+    #[tokio::test]
+    async fn a_deferred_turn_is_claimed_once_a_sweep_and_offered_again_once_its_chat_frees() {
+        let server = Server::new(Some(Plan::Enterprise)).await;
+        let pool = server.database.pool.clone();
+        let (workspace, user, chat) = member_chat(&pool).await;
+        let turn = owed_turn(&pool, workspace, user, chat).await;
+        sqlx::query(
+            "INSERT INTO chat_leases (chat_id, owner, fence, expires_at) \
+             VALUES ($1, gen_random_uuid(), 1, clock_timestamp() + interval '1 hour')",
+        )
+        .bind(chat)
+        .execute(&pool)
+        .await
+        .expect("another turn holds the chat");
+        let claimant = fleet::claimant(&server.state).await;
+        let state = &server.state;
+        let claims = AtomicU32::new(0);
+
+        let swept = tokio::time::timeout(
+            SWEEP,
+            claim_owed(state, Sweep::All, Lease::default(), claimant, |claimed| {
+                claims.fetch_add(1, Ordering::SeqCst);
+                run(state, claimed, Lease::default(), claimant)
+            }),
+        )
+        .await;
+        let deferred = claims.load(Ordering::SeqCst);
+        let owed: Option<(i32, bool)> = sqlx::query_as(
+            "SELECT attempts, claimed_at IS NOT NULL FROM reminder_turns WHERE id = $1",
+        )
+        .bind(turn)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM chat_leases WHERE chat_id = $1")
+            .bind(chat)
+            .execute(&pool)
+            .await
+            .expect("the other turn is over");
+        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::time::timeout(
+            SWEEP,
+            claim_owed(state, Sweep::All, Lease::default(), claimant, |claimed| {
+                offered.lock().unwrap().push(claimed.id);
+                std::future::ready(())
+            }),
+        )
+        .await
+        .expect("the next sweep ends");
+        let offered = offered.lock().unwrap().clone();
+        server.remove().await;
+
+        assert!(
+            swept.is_ok(),
+            "the sweep kept claiming the firing it had just given back"
+        );
+        assert_eq!(
+            deferred, 1,
+            "the deferred firing was claimed once that sweep"
+        );
+        assert_eq!(
+            owed,
+            Some((0, false)),
+            "the deferred firing is owed again with no attempt counted"
+        );
+        assert_eq!(
+            offered,
+            [turn],
+            "the next sweep offers the firing again once its chat is free"
+        );
+    }
+
+    /// A one-shot reminder in `chat` and the turn its firing owes.
+    async fn owed_turn(pool: &PgPool, workspace: Uuid, user: Uuid, chat: Uuid) -> Uuid {
+        let reminder: Uuid = sqlx::query_scalar(
+            "INSERT INTO reminders (workspace_id, chat_id, created_by, content, due_at, prompt) \
+             VALUES ($1, $2, $3, 'Check', NOW(), 'Check the build') RETURNING id",
+        )
+        .bind(workspace)
+        .bind(chat)
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .expect("a reminder");
+        sqlx::query_scalar(
+            "INSERT INTO reminder_turns (reminder_id, workspace_id, chat_id, created_by, prompt) \
+             VALUES ($1, $2, $3, $4, 'Check the build') RETURNING id",
+        )
+        .bind(reminder)
+        .bind(workspace)
+        .bind(chat)
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .expect("an owed turn")
+    }
+
+    /// A workspace with one member who may write in it, and a chat there.
+    async fn member_chat(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+        let organization: Uuid = sqlx::query_scalar(
+            "INSERT INTO organizations (name, slug) VALUES ('Fleet', gen_random_uuid()::text) \
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("an organization");
+        let workspace: Uuid = sqlx::query_scalar(
+            "INSERT INTO workspaces (organization_id, name, slug) \
+             VALUES ($1, 'Fleet', gen_random_uuid()::text) RETURNING id",
+        )
+        .bind(organization)
+        .fetch_one(pool)
+        .await
+        .expect("a workspace");
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) \
+             VALUES (gen_random_uuid()::text || '@zone.test', 'test-only') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("a user");
+        sqlx::query(
+            "INSERT INTO organization_members (organization_id, user_id, role) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(organization)
+        .bind(user)
+        .bind(OrgRole::Member.as_str())
+        .execute(pool)
+        .await
+        .expect("an organization membership");
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)",
+        )
+        .bind(workspace)
+        .bind(user)
+        .bind(WorkspaceRole::Member.as_str())
+        .execute(pool)
+        .await
+        .expect("a workspace membership");
+        let chat: Uuid = sqlx::query_scalar(
+            "INSERT INTO chats (workspace_id, title, model_name) \
+             VALUES ($1, 'Fleet', 'test') RETURNING id",
+        )
+        .bind(workspace)
+        .fetch_one(pool)
+        .await
+        .expect("a chat");
+        (workspace, user, chat)
     }
 }

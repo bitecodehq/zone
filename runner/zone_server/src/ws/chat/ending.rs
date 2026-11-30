@@ -4,9 +4,6 @@ use std::borrow::Cow;
 
 use super::{CUT_SHORT_NOTE, INTERRUPTED_NOTE, TRUNCATED_NOTE};
 
-/// The longest reason a note carries. A provider that answers a broken turn
-/// with a paragraph, or with its whole traceback, says the useful part first;
-/// the rest would bury the answer the reader came back for.
 const LONGEST_REASON: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +21,6 @@ pub(super) enum Ending<'a> {
 
 impl Ending<'_> {
     /// What the stored answer closes with, so a reader can tell it did not end on its own.
-    ///
-    /// The reason is stored with the note rather than sent beside it: the frame that carries a
-    /// failure is live only, so a reader who navigates away and back is otherwise left with a
-    /// marker and nothing that says what broke.
     pub(super) fn note(self) -> Option<Cow<'static, str>> {
         match self {
             Self::Finished => None,
