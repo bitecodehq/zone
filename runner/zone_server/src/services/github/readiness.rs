@@ -221,8 +221,7 @@ pub trait ReviewSignal: Send + Sync {
     /// bot it does not know is held to full marks on whatever scale that bot
     /// used, because nothing here can tell which of that bot's scores means
     /// "ship it".
-    fn requirement(&self, observed: Option<Confidence>) -> Confidence {
-        let _ = observed;
+    fn requirement(&self, _observed: Option<Confidence>) -> Confidence {
         self.required()
     }
 
@@ -465,7 +464,7 @@ impl ReviewSignals {
     }
 
     /// A generic signal for every bot that commented and this set does not
-    /// name, newest account order, once each.
+    /// name, once each, in the order they first commented.
     ///
     /// A bot is one GitHub marked as a bot, which it does by suffixing the
     /// login REST reports with `[bot]`. A person's comment is never read as a

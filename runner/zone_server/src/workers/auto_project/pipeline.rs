@@ -685,9 +685,6 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
             };
             return step.set(Stage::AwaitingReviews, Some(&reason)).await;
         }
-        // A bot whose review command this build does not know is waited for
-        // and never prodded: a guessed command only posts a comment that bot
-        // ignores, and the grace still runs out on it.
         let askable: Vec<&SignalKind> = waiting
             .iter()
             .filter(|kind| kind.trigger_command().is_some())

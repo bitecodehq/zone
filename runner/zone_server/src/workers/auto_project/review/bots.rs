@@ -26,6 +26,8 @@ use abnegate_vcs::IssueComment;
 use abnegate_vcs::ReviewRecord;
 use abnegate_vcs::ReviewThreadRecord;
 
+/// The suffix GitHub puts on a bot account's login over REST.
+const BOT_SUFFIX: &str = "[bot]";
 /// Characters of a thread's opening comment kept as a finding's title.
 const TITLE_CHARS: usize = 140;
 /// Characters of a thread's opening comment kept as a finding's detail.
@@ -93,10 +95,12 @@ pub fn expected(
     if explicit {
         return expected;
     }
-    for comment in comments {
-        let Some(kind) = unnamed(&comment.author) else {
-            continue;
-        };
+    let shown = prior
+        .iter()
+        .filter(|row| row.is_bot())
+        .filter_map(|row| SignalKind::parse(&row.reviewer))
+        .chain(comments.iter().filter_map(unnamed));
+    for kind in shown {
         if !expected.contains(&kind) {
             expected.push(kind);
         }
@@ -104,15 +108,17 @@ pub fn expected(
     expected
 }
 
-/// The bot behind a comment's author, when GitHub marked that author a bot.
+/// The bot behind a comment, when GitHub marked its author a bot and the
+/// comment reads as a review summary.
 ///
 /// GitHub suffixes a bot's login with `[bot]` on the REST responses these
 /// comments are read from, which is the only thing that separates a bot from a
-/// person here. A person's comment never starts a round of bot review.
-fn unnamed(author: &str) -> Option<SignalKind> {
-    let login = author.trim();
-    login.strip_suffix("[bot]")?;
-    SignalKind::parse(login)
+/// person here. A person's comment never starts a round of bot review, and nor
+/// does a deploy preview or coverage report from a bot that does not review.
+fn unnamed(comment: &IssueComment) -> Option<SignalKind> {
+    comment.author.trim().strip_suffix(BOT_SUFFIX)?;
+    let kind = SignalKind::parse(&comment.author)?;
+    kind.as_signal().identifies(&comment.body).then_some(kind)
 }
 
 /// One bot's review of one head, ready to record.
@@ -178,8 +184,6 @@ pub fn round(
             }
         })
         .collect();
-    // The bar is the one for the scale this bot published on: its own, where
-    // this build knows it, and full marks where it does not.
     let required = signal.requirement(Some(score.confidence));
     let verdict = if score.confidence.satisfies(required) && findings.is_empty() {
         Verdict::Approve
@@ -300,7 +304,11 @@ pub fn display_name(reviewer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::auto_projects::ReviewerKind;
     use abnegate_vcs::ThreadComment;
+    use chrono::Utc;
+    use serde_json::json;
+    use uuid::Uuid;
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -560,6 +568,44 @@ mod tests {
         assert!(
             expected(&config, &[], &[comment("a-colleague", &summary)], &[]).is_empty(),
             "a person's comment never makes a bot expected"
+        );
+        assert!(
+            expected(
+                &config,
+                &[],
+                &[
+                    comment("vercel[bot]", "Deployment preview is ready."),
+                    comment(
+                        "codecov[bot]",
+                        "Patch coverage is 92.31% of modified lines."
+                    ),
+                ],
+                &[]
+            )
+            .is_empty(),
+            "a bot that comments without reviewing is never waited for"
+        );
+        let earlier = ReviewRow {
+            id: Uuid::new_v4(),
+            task_id: Uuid::nil(),
+            run_id: None,
+            round: 1,
+            head: HEAD.to_string(),
+            reviewer_kind: ReviewerKind::Bot.as_str().to_string(),
+            reviewer: "appwrite".to_string(),
+            author_model: None,
+            same_model: false,
+            verdict: Verdict::Approve,
+            summary: String::new(),
+            findings: json!([]),
+            addressed: json!([]),
+            external_id: None,
+            created_at: Utc::now(),
+        };
+        assert_eq!(
+            expected(&config, &[earlier], &[], &[]),
+            vec![SignalKind::Other("appwrite".to_string())],
+            "a bot that reviewed an earlier round is still expected"
         );
 
         let kind = SignalKind::Other("appwrite".to_string());
