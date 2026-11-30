@@ -26,12 +26,15 @@ function review(overrides: Partial<PullRequestReview>): PullRequestReview {
 }
 
 describe('ZoneReview', () => {
-  it('says the head is being reviewed while the review waits or runs', () => {
-    for (const phase of ['waiting', 'reviewing'] as const) {
+  it('says the review is pending before it starts, and reviewing while it runs', () => {
+    for (const [phase, text] of [
+      ['waiting', 'Review pending'],
+      ['reviewing', 'Reviewing'],
+    ] as const) {
       const { unmount } = render(<ZoneReview review={review({ phase, verdict: null })} />);
 
-      const chip = screen.getByRole('img', { name: /^Reviewing/ });
-      expect(chip).toHaveTextContent('Reviewing');
+      const chip = screen.getByRole('img', { name: new RegExp(`^${text}:`) });
+      expect(chip).toHaveTextContent(text);
       expect(chip).toHaveClass('is-pending');
       unmount();
     }

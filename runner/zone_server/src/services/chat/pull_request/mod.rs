@@ -132,6 +132,7 @@ pub async fn track(
                 comments.as_deref(),
             )
             .await;
+            held::forsake(state, &mut row, &status).await;
             let status = held::present(status.reviewed(review), &row);
             let status = held::hold(state, workspace_id, &mut row, status).await;
             remember(state, &row, &status).await;
@@ -354,6 +355,11 @@ async fn resolved(
 
 async fn remember(state: &AppState, row: &PullRequestRow, status: &Status) {
     state.pull_request_statuses().put(row.id, status.clone());
+    if status.state == State::Merged
+        && let Err(error) = chat_pull_requests::settle(state.db(), row.id).await
+    {
+        tracing::warn!(pull_request = %row.id, %error, "could not record that a pull request merged");
+    }
     if row.title.as_deref() != Some(status.title.as_str())
         && let Err(error) = chat_pull_requests::retitle(state.db(), row.id, &status.title).await
     {

@@ -126,8 +126,9 @@ export function reviewReading(review: PullRequestReview | null): ReviewReading |
     case 'waiting':
       return {
         signal: 'pending',
-        text: 'Reviewing',
-        label: 'Reviewing: Zone reviews this head once a review bot has had its chance to',
+        text: 'Review pending',
+        label:
+          'Review pending: Zone reviews this head once its checks pass and a review bot has had its chance to',
       };
     case 'reviewing':
       return {

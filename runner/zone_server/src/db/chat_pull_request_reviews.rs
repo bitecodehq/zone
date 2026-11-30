@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::{Executor, Postgres};
+use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
 use super::DbResult;
@@ -27,9 +27,17 @@ pub use verdict::Verdict;
 /// it over, since the process running it is gone.
 pub const ABANDONED: Duration = Duration::from_secs(120);
 
+/// How long a review that reached no verdict waits before it is tried again:
+/// most such failures are an endpoint restarting or GitHub answering 5xx.
+pub const RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// How many times one head's review runs before a failure is left standing,
+/// since each run spends a model's tokens on the same diff.
+pub const ATTEMPTS: i32 = 3;
+
 macro_rules! columns {
     () => {
-        "id, pull_request_id, head, phase, checks_passed_at, started_at, reviewer, verdict, summary, findings, reason, reviewed_at"
+        "id, pull_request_id, head, phase, checks_passed_at, attempts, started_at, reviewer, verdict, summary, findings, reason, reviewed_at"
     };
 }
 
@@ -42,6 +50,8 @@ pub struct ReviewRow {
     /// When a status read first found this head's checks passing, which is
     /// what a review bot's grace is counted from.
     pub checks_passed_at: DateTime<Utc>,
+    /// How many times a review of this head was started.
+    pub attempts: i32,
     pub started_at: Option<DateTime<Utc>>,
     pub reviewer: Option<String>,
     verdict: Option<String>,
@@ -60,6 +70,11 @@ impl ReviewRow {
     pub fn verdict(&self) -> Option<Verdict> {
         self.verdict.as_deref().and_then(Verdict::parse)
     }
+
+    /// Whether a review of this head that reached no verdict runs again.
+    pub fn retries(&self) -> bool {
+        self.phase() == Phase::Failed && self.attempts < ATTEMPTS
+    }
 }
 
 /// The review of `head`, creating it as waiting when this is the first status
@@ -67,30 +82,31 @@ impl ReviewRow {
 /// says a review bot already summarised it. A bot that speaks while the head
 /// is still waiting takes it over; one that speaks after Zone's review started
 /// changes nothing, since that review stands too.
-pub async fn sight<'e, E>(
-    executor: E,
+pub async fn sight(
+    pool: &PgPool,
     pull_request_id: Uuid,
     head: &str,
     bot: bool,
-) -> DbResult<ReviewRow>
-where
-    E: Executor<'e, Database = Postgres>,
-{
-    sqlx::query_as(concat!(
+) -> DbResult<ReviewRow> {
+    let sighted: Option<ReviewRow> = sqlx::query_as(concat!(
         "INSERT INTO chat_pull_request_reviews (pull_request_id, head, phase)
          VALUES ($1, $2, CASE WHEN $3 THEN 'bot' ELSE 'waiting' END)
-         ON CONFLICT (pull_request_id, head) DO UPDATE SET phase = CASE
-             WHEN $3 AND chat_pull_request_reviews.phase = 'waiting' THEN 'bot'
-             ELSE chat_pull_request_reviews.phase
-         END
+         ON CONFLICT (pull_request_id, head) DO UPDATE SET phase = 'bot'
+             WHERE $3 AND chat_pull_request_reviews.phase = 'waiting'
          RETURNING ",
         columns!()
     ))
     .bind(pull_request_id)
     .bind(head)
     .bind(bot)
-    .fetch_one(executor)
-    .await
+    .fetch_optional(pool)
+    .await?;
+    match sighted {
+        Some(sighted) => Ok(sighted),
+        None => get(pool, pull_request_id, head)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound),
+    }
 }
 
 /// The review of `head`, if any status read ever found its checks passing.
@@ -115,8 +131,9 @@ where
 
 /// Claims the review of `head` for this reader, answering with it only when
 /// this call is the one that started it: the head has waited out the bot's
-/// `grace` since its checks passed, or the review that held it stopped beating
-/// for [`ABANDONED`]. The pull request must still be shown in its chat.
+/// `grace` since its checks passed, the review that held it stopped beating
+/// for [`ABANDONED`], or one that reached no verdict has waited [`RETRY`] and
+/// has attempts left. The pull request must still be shown in its chat.
 pub async fn claim<'e, E>(
     executor: E,
     pull_request_id: Uuid,
@@ -128,11 +145,13 @@ where
 {
     sqlx::query_as(concat!(
         "UPDATE chat_pull_request_reviews
-         SET phase = 'reviewing', started_at = NOW(), heartbeat_at = NOW()
+         SET phase = 'reviewing', started_at = NOW(), heartbeat_at = NOW(), attempts = attempts + 1
          WHERE pull_request_id = $1 AND head = $2
            AND (
                (phase = 'waiting' AND checks_passed_at <= NOW() - make_interval(secs => $3))
                OR (phase = 'reviewing' AND heartbeat_at < NOW() - make_interval(secs => $4))
+               OR (phase = 'failed' AND attempts < $5
+                   AND reviewed_at <= NOW() - make_interval(secs => $6))
            )
            AND EXISTS (
                SELECT 1 FROM chat_pull_requests
@@ -145,6 +164,8 @@ where
     .bind(head)
     .bind(grace.as_secs_f64())
     .bind(ABANDONED.as_secs_f64())
+    .bind(ATTEMPTS)
+    .bind(RETRY.as_secs_f64())
     .fetch_optional(executor)
     .await
 }
@@ -486,6 +507,71 @@ mod tests {
             .await
             .expect("the claim");
         assert_eq!(taken.map(|taken| taken.id), Some(claimed.id));
+    }
+
+    #[tokio::test]
+    async fn a_review_that_reached_no_verdict_runs_again_after_a_wait_until_its_attempts_run_out() {
+        let pool = pool().await;
+        let row = pull_request(&pool).await;
+        sight(&pool, row.id, HEAD, false).await.expect("a sighting");
+        let mut claimed = claim(&pool, row.id, HEAD, Duration::ZERO)
+            .await
+            .expect("the claim")
+            .expect("the review");
+        for attempt in 1..=ATTEMPTS {
+            assert_eq!(claimed.attempts, attempt);
+            let failed = fail(&pool, claimed.id, "the endpoint was restarting")
+                .await
+                .expect("the update")
+                .expect("the review was running");
+            assert_eq!(failed.retries(), attempt < ATTEMPTS);
+            assert_eq!(
+                claim(&pool, row.id, HEAD, Duration::ZERO)
+                    .await
+                    .expect("the claim"),
+                None,
+                "a failure waits before it is tried again"
+            );
+            sqlx::query(
+                "UPDATE chat_pull_request_reviews SET reviewed_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+            )
+            .bind(claimed.id)
+            .execute(&pool)
+            .await
+            .expect("the wait passes");
+            match claim(&pool, row.id, HEAD, Duration::ZERO)
+                .await
+                .expect("the claim")
+            {
+                Some(again) => claimed = again,
+                None => {
+                    assert_eq!(attempt, ATTEMPTS, "attempt {attempt} was not retried");
+                    return;
+                }
+            }
+        }
+        panic!("a head was reviewed more than {ATTEMPTS} times");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_head_is_sighted_without_being_written_again() {
+        let pool = pool().await;
+        let row = pull_request(&pool).await;
+        sight(&pool, row.id, HEAD, false).await.expect("a sighting");
+        let written = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT xmin::text FROM chat_pull_request_reviews WHERE pull_request_id = $1",
+            )
+            .bind(row.id)
+            .fetch_one(&pool)
+            .await
+            .expect("the row's version")
+        };
+        let before = written(pool.clone()).await;
+
+        sight(&pool, row.id, HEAD, false).await.expect("a sighting");
+
+        assert_eq!(written(pool.clone()).await, before);
     }
 
     #[tokio::test]

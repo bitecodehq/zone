@@ -132,8 +132,10 @@ describe('reviewReading', () => {
     reviewed_at: '2026-11-05T10:05:00Z',
   } as const;
 
-  it('reads a review that is waiting or running as reviewing', () => {
-    expect(reviewReading({ ...reviewed, phase: 'waiting', verdict: null })?.text).toBe('Reviewing');
+  it('reads a review not yet started as pending, and one running as reviewing', () => {
+    expect(reviewReading({ ...reviewed, phase: 'waiting', verdict: null })?.text).toBe(
+      'Review pending'
+    );
     expect(reviewReading({ ...reviewed, phase: 'reviewing', verdict: null })?.text).toBe(
       'Reviewing'
     );

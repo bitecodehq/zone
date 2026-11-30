@@ -996,6 +996,10 @@ mod tests {
         let state = AppState::new(AppState::for_tests().config().clone(), pool.clone(), None);
         let rounds = state.config().auto.max_review_rounds;
         for round in 0..=rounds {
+            assert!(
+                rounds_left(&state, &row).await,
+                "{round} reviewed heads still leave a round for a fix"
+            );
             let head = format!("{round:040x}");
             chat_pull_request_reviews::sight(&pool, row.id, &head, false)
                 .await
@@ -1017,6 +1021,7 @@ mod tests {
             .await
             .expect("the verdict");
         }
+        assert!(!rounds_left(&state, &row).await);
         let branch = BranchName::parse("fix/widgets").expect("a branch");
         let head = CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("a head");
 

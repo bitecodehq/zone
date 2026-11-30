@@ -4,6 +4,7 @@ CREATE TABLE chat_pull_request_reviews (
     head text NOT NULL,
     phase text DEFAULT 'waiting'::text NOT NULL,
     checks_passed_at timestamp with time zone DEFAULT now() NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
     started_at timestamp with time zone,
     heartbeat_at timestamp with time zone,
     reviewer text,
@@ -19,3 +20,4 @@ CREATE TABLE chat_pull_request_reviews (
 CREATE UNIQUE INDEX chat_pull_request_reviews_head_key ON chat_pull_request_reviews (pull_request_id, head);
 
 ALTER TABLE chat_pull_requests ADD COLUMN auto_merge boolean DEFAULT false NOT NULL;
+ALTER TABLE chat_pull_requests ADD COLUMN merged_at timestamp with time zone;

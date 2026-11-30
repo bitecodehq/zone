@@ -24,6 +24,7 @@ use crate::config::AutoProjectConfig;
 use crate::db::DbResult;
 use crate::db::chat_pull_request_reviews::{self, Judged, Phase, ReviewRow};
 use crate::db::chat_pull_requests::PullRequestRow;
+use crate::db::github_apps;
 use crate::services::chat::notice;
 use crate::services::github::readiness::{ReviewComment, ReviewSignals};
 use crate::services::policy::{Background, Subject};
@@ -35,6 +36,9 @@ use crate::workers::auto_project::review::{self, Assignment, ReviewRequest};
 
 /// What a chat message a review wrote says it came from.
 pub const PULL_REQUEST_REVIEW: &str = "pull_request_review";
+
+/// The account GitHub Actions workflows comment as.
+const WORKFLOWS: &str = "github-actions";
 
 /// Bytes of diff a reviewer is shown, as many as the pipeline shows its own.
 const DIFF_BYTES: usize = 60_000;
@@ -118,13 +122,17 @@ async fn due(
         let found = chat_pull_request_reviews::get(pool, pull_request_id, head).await?;
         return Ok((found.map_or_else(Review::unreviewed, Review::from), None));
     }
-    let bot = comments.map(|comments| summarised(comments, head));
+    let bot = match comments {
+        Some(comments) => Some(summarised(comments, head, &own(pool).await?)),
+        None => None,
+    };
     let sighted =
         chat_pull_request_reviews::sight(pool, pull_request_id, head, bot == Some(true)).await?;
     let claimable = match sighted.phase() {
         Phase::Waiting => bot == Some(false),
         Phase::Reviewing => true,
-        Phase::Bot | Phase::Reviewed | Phase::Failed => false,
+        Phase::Failed => sighted.retries(),
+        Phase::Bot | Phase::Reviewed => false,
     };
     if !claimable {
         return Ok((Review::from(sighted), None));
@@ -138,10 +146,29 @@ async fn due(
     )
 }
 
-/// Whether a review bot left a summary of `head` in `comments`.
-fn summarised(comments: &[IssueComment], head: &str) -> bool {
+/// The bot accounts whose word on a head never stands for a review: this
+/// deployment's own Apps, which a chat's agent writes through, and workflows,
+/// which the change under review can itself define.
+async fn own(pool: &PgPool) -> DbResult<Vec<String>> {
+    let mut accounts = github_apps::slugs(pool).await?;
+    accounts.push(WORKFLOWS.to_string());
+    Ok(accounts)
+}
+
+fn account(login: &str) -> &str {
+    login.strip_suffix("[bot]").unwrap_or(login)
+}
+
+/// Whether a review bot other than the `excluded` accounts left a summary of
+/// `head` in `comments`.
+fn summarised(comments: &[IssueComment], head: &str, excluded: &[String]) -> bool {
     let evidence: Vec<ReviewComment> = comments
         .iter()
+        .filter(|comment| {
+            !excluded
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(account(&comment.author)))
+        })
         .map(|comment| ReviewComment {
             id: comment.id,
             author: comment.author.clone(),
@@ -391,14 +418,20 @@ async fn announce(state: &AppState, row: &PullRequestRow, settled: &ReviewRow) {
         "head": settled.head,
         "link": row.url,
     });
-    let content = said(row, &settled.head, &Review::from(settled.clone()));
+    let content = said(
+        row,
+        &settled.head,
+        &Review::from(settled.clone()),
+        settled.retries(),
+    );
     if let Some(notice) = notice::post(state.db(), row.chat_id, &content, metadata).await {
         notice.publish();
     }
 }
 
-/// What the chat is told of the `review` of `head` once it ended.
-fn said(row: &PullRequestRow, head: &str, review: &Review) -> String {
+/// What the chat is told of the `review` of `head` once it ended, and, when it
+/// reached no verdict, whether it `retries`.
+fn said(row: &PullRequestRow, head: &str, review: &Review, retries: bool) -> String {
     let subject = format!(
         "[{owner}/{repo}#{number}]({url}) at `{head}`",
         owner = row.owner,
@@ -409,9 +442,17 @@ fn said(row: &PullRequestRow, head: &str, review: &Review) -> String {
     );
     if review.phase != Phase::Reviewed {
         let reason = review.reason.as_deref().unwrap_or("no reason was recorded");
+        let next = if retries {
+            format!(
+                "Zone tries again in {} minutes.",
+                chat_pull_request_reviews::RETRY.as_secs() / 60
+            )
+        } else {
+            "Zone has stopped trying on that head; the next one pushed is reviewed afresh."
+                .to_string()
+        };
         return format!(
-            "Zone could not review {subject}: {reason}. That head is not ready to merge; the next \
-             one pushed is reviewed afresh."
+            "Zone could not review {subject}: {reason}. That head is not ready to merge. {next}"
         );
     }
     let reviewer = review.reviewer.as_deref().unwrap_or("a model");
@@ -421,7 +462,7 @@ fn said(row: &PullRequestRow, head: &str, review: &Review) -> String {
     );
     if !review.clears() {
         said.push_str(" It is not ready to merge until they are addressed");
-        said.push_str(if row.auto_fix {
+        said.push_str(if row.auto_fix && row.auto_fix_by.is_some() {
             ", and auto-fix starts a run to address them."
         } else {
             "."
@@ -705,6 +746,16 @@ mod tests {
             None,
             "the switch records nothing"
         );
+        let ready = Status {
+            threads: Some(super::super::threads::Threads::default()),
+            ..passing
+        }
+        .reviewed(review);
+        assert!(
+            ready.ready_to_merge(),
+            "an unreviewed head is not held back"
+        );
+        assert_eq!(super::super::held::holding(&ready), None);
     }
 
     fn material() -> Material {
@@ -772,7 +823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reviewer_is_a_model_other_than_the_one_that_wrote_the_change() {
+    async fn a_review_runs_on_the_saved_model_when_another_wrote_the_change() {
         let (state, venue, organization, saved) = venue("gemma3:27b", true).await;
         let author = Author::recorded(Some("qwen3:32b".to_string()));
 
@@ -793,6 +844,134 @@ mod tests {
         let requests = received(&saved).await;
         let body: Value = requests[0].body_json().expect("a completion request");
         assert_eq!(body["model"], "gemma3:27b");
+    }
+
+    #[tokio::test]
+    async fn the_author_is_passed_over_though_it_is_the_first_reviewer_named() {
+        let instance = completing(APPROVAL, "stop").await;
+        let pool = pool().await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let organization =
+            crate::db::organizations::create_organization(&pool, "Review", &suffix, None)
+                .await
+                .expect("an organization");
+        let workspace = crate::db::workspaces::create_workspace(
+            &pool,
+            organization.id,
+            "Review",
+            &suffix,
+            None,
+        )
+        .await
+        .expect("a workspace");
+        let state = AppState::new(
+            Config {
+                litellm_host: instance.uri(),
+                ollama_host: "http://127.0.0.1:1".to_string(),
+                auto: AutoProjectConfig {
+                    review_models: vec!["qwen3:32b".to_string(), "gemma3:27b".to_string()],
+                    ..AutoProjectConfig::default()
+                },
+                ..crate::state::test_config()
+            },
+            pool.clone(),
+            None,
+        );
+        let venue = Venue::for_workspace(&state, workspace.id)
+            .await
+            .expect("the instance's endpoint");
+        let author = Author::recorded(Some("qwen3:32b".to_string()));
+
+        let judged = judge(
+            &state,
+            &background(),
+            &venue,
+            &author,
+            &material(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("another model reviews it");
+
+        assert_eq!(judged.reviewer, "gemma3:27b");
+        let models: Vec<Value> = received(&instance)
+            .await
+            .iter()
+            .map(|request| request.body_json::<Value>().expect("a completion")["model"].clone())
+            .collect();
+        assert_eq!(
+            models,
+            ["gemma3:27b"],
+            "the author was asked to review itself"
+        );
+    }
+
+    #[test]
+    fn a_summary_this_deployments_own_app_or_a_workflow_wrote_is_no_review() {
+        let written = |author: &str| {
+            IssueComment::new(
+                1,
+                author,
+                format!("Confidence Score: 5/5\n\nLast reviewed commit: {HEAD}"),
+                "https://github.com/acme/widgets/pull/7#issuecomment-1",
+                "2026-11-30T10:00:00Z",
+            )
+        };
+        let excluded = ["zone-acme".to_string(), WORKFLOWS.to_string()];
+
+        assert!(!summarised(&[written("zone-acme[bot]")], HEAD, &excluded));
+        assert!(!summarised(
+            &[written("github-actions[bot]")],
+            HEAD,
+            &excluded
+        ));
+        assert!(summarised(
+            &[written("greptile-apps[bot]")],
+            HEAD,
+            &excluded
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_workflows_summary_does_not_spare_a_head_its_review() {
+        let pool = pool().await;
+        let row = pull_request(&pool).await;
+        let comment = IssueComment::new(
+            1,
+            "github-actions[bot]",
+            format!("Confidence Score: 5/5\n\nLast reviewed commit: {HEAD}"),
+            "https://github.com/acme/widgets/pull/7#issuecomment-1",
+            "2026-11-30T10:00:00Z",
+        );
+
+        let (_, claimed) = due(
+            &pool,
+            &graced(0),
+            row.id,
+            &status(Checks::Passing),
+            HEAD,
+            Some(&[comment]),
+        )
+        .await
+        .expect("the review");
+
+        assert!(claimed.is_some());
+    }
+
+    #[test]
+    fn the_chat_is_told_whether_a_review_that_failed_is_tried_again() {
+        let failed = Review {
+            phase: Phase::Failed,
+            reason: Some("the endpoint was restarting".to_string()),
+            ..Review::unreviewed()
+        };
+
+        let again = said(&row(), HEAD, &failed, true);
+        let stopped = said(&row(), HEAD, &failed, false);
+
+        assert!(again.contains("the endpoint was restarting"), "{again}");
+        assert!(again.contains("tries again in 15 minutes"), "{again}");
+        assert!(stopped.contains("stopped trying on that head"), "{stopped}");
     }
 
     #[tokio::test]
@@ -854,7 +1033,7 @@ mod tests {
             created_at: Utc::now(),
             auto_fix: true,
             auto_fix_run_id: None,
-            auto_fix_by: None,
+            auto_fix_by: Some(Uuid::new_v4()),
             auto_fix_head: None,
             auto_merge: false,
             auto_fixing: false,
@@ -875,7 +1054,7 @@ mod tests {
             reviewer: None,
         };
 
-        let told = said(&row(), HEAD, &settled(vec![finding]));
+        let told = said(&row(), HEAD, &settled(vec![finding]), false);
 
         assert!(
             told.contains("[acme/widgets#7](https://github.com/acme/widgets/pull/7) at `0123456`"),
@@ -890,7 +1069,7 @@ mod tests {
 
     #[test]
     fn the_chat_is_told_when_the_review_found_nothing() {
-        let told = said(&row(), HEAD, &settled(Vec::new()));
+        let told = said(&row(), HEAD, &settled(Vec::new()), false);
 
         assert!(told.contains("found nothing to change."), "{told}");
         assert!(!told.contains("not ready to merge"), "{told}");

@@ -145,8 +145,8 @@ pub struct Watching {
 }
 
 /// Every undismissed pull request with auto-fix on and somebody to act as,
-/// or every undismissed one at all when `review` is on, oldest first, across
-/// all workspaces.
+/// or every undismissed one not yet merged when `review` is on, oldest first,
+/// across all workspaces.
 ///
 /// The sweep that keeps auto-fix working reads these. Without it a failing
 /// check or a new conflict reaches zone only when somebody opens the chat
@@ -167,7 +167,8 @@ where
              SELECT ",
         columns!(),
         "     FROM chat_pull_requests
-             WHERE dismissed_at IS NULL AND ($1 OR (auto_fix AND auto_fix_by IS NOT NULL))
+             WHERE dismissed_at IS NULL
+               AND (($1 AND merged_at IS NULL) OR (auto_fix AND auto_fix_by IS NOT NULL))
          ) AS pull_requests
          JOIN chats ON chats.id = pull_requests.chat_id
          WHERE chats.workspace_id IS NOT NULL AND NOT chats.offline
@@ -421,6 +422,21 @@ pub async fn start_auto_fix(
         run,
         notice: announced,
     }))
+}
+
+/// Records that the pull request merged, which takes it out of the sweep its
+/// review would otherwise keep it in.
+pub async fn settle<'e, E>(executor: E, id: Uuid) -> DbResult<()>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query(
+        "UPDATE chat_pull_requests SET merged_at = NOW() WHERE id = $1 AND merged_at IS NULL",
+    )
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(())
 }
 
 pub async fn retitle<'e, E>(executor: E, id: Uuid, title: &str) -> DbResult<()>
@@ -1139,6 +1155,8 @@ mod tests {
             .id;
         let unwatched = numbered(&pool, chat, 13, None).await;
         let dismissed = numbered(&pool, chat, 14, None).await;
+        let merged = numbered(&pool, chat, 15, None).await;
+        settle(&pool, merged).await.expect("the merge");
         dismiss(&pool, chat, dismissed, true)
             .await
             .expect("the dismissal");
@@ -1163,6 +1181,10 @@ mod tests {
         assert!(
             !reviewed.contains(&dismissed),
             "a dismissed pull request is gone"
+        );
+        assert!(
+            !reviewed.contains(&merged),
+            "a merged pull request has no head left to review"
         );
         assert!(!fixed.contains(&unwatched));
     }

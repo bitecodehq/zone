@@ -22,27 +22,59 @@ use crate::state::AppState;
 
 /// `status` with auto-merge as Zone offers it on `row`: held when Zone holds
 /// the merge, and with only what also stops Zone merging it standing in the
-/// way of asking for that. A head still held back by its review cannot be
-/// merged now, so GitHub's word that it could be does not stand.
+/// way of asking for that. Zone merges through the merge API rather than
+/// GitHub's auto-merge, so the repository's auto-merge setting and the token's
+/// right to set it do not stand, and a head still held back by its review
+/// cannot be merged now whatever GitHub says. Cancelling a merge Zone holds
+/// needs nothing from GitHub, so nothing stands in its way.
 pub fn present(mut status: Status, row: &PullRequestRow) -> Status {
     let Some(review) = &status.review else {
         return status;
     };
     let holding = !review.clears();
     status.auto_merge.held = row.auto_merge;
-    if !status.auto_merge.on() {
-        let unavailable = status.auto_merge.unavailable.as_deref();
-        let stands = match unavailable {
-            Some(AutoMerge::MERGEABLE) => !holding,
-            Some(AutoMerge::FORBIDDEN | AutoMerge::UNREAD) => false,
-            Some(_) => true,
-            None => false,
-        };
-        if !stands {
-            status.auto_merge.unavailable = None;
-        }
+    if status.auto_merge.enabled {
+        return status;
+    }
+    let stands = match status.auto_merge.unavailable.as_deref() {
+        _ if status.auto_merge.held => false,
+        Some(AutoMerge::MERGEABLE) => !holding,
+        Some(AutoMerge::DRAFT | AutoMerge::SETTLED) => true,
+        _ => false,
+    };
+    if !stands {
+        status.auto_merge.unavailable = None;
     }
     status
+}
+
+/// Lets go of a merge Zone held for `row` once Zone no longer reviews every
+/// head, and says so, so that turning the review back on never merges a pull
+/// request on a wish nobody holds any more.
+pub async fn forsake(state: &AppState, row: &mut PullRequestRow, status: &Status) {
+    if state.config().auto.chat_review || !row.auto_merge {
+        return;
+    }
+    match chat_pull_requests::set_auto_merge(state.db(), row.chat_id, row.id, false).await {
+        Ok(Some(released)) => *row = released,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(pull_request = %row.id, %error, "could not let go of a merge Zone held");
+            return;
+        }
+    }
+    if status.open() {
+        say(
+            state,
+            row,
+            &format!(
+                "Zone no longer holds the merge of {name}, since it no longer reviews every head. \
+                 Turn on Merge when ready again to have GitHub merge it.",
+                name = name(row),
+            ),
+        )
+        .await;
+    }
 }
 
 /// Why GitHub's own auto-merge has to come off `status`, if it does.
@@ -65,6 +97,7 @@ pub async fn hold(
     let Some(reason) = holding(&status) else {
         return status;
     };
+    let held = row.auto_merge;
     if let Err(error) = super::release(state, workspace_id, row).await {
         tracing::warn!(pull_request = %row.id, %error, "could not turn off auto-merge on a head its review holds back");
         return status;
@@ -78,6 +111,9 @@ pub async fn hold(
     }
     status.auto_merge.enabled = false;
     status.auto_merge.held = row.auto_merge;
+    if held {
+        return status;
+    }
     say(
         state,
         row,
@@ -300,15 +336,34 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_zone_holds_can_always_be_cancelled() {
+        for reason in [
+            AutoMerge::MERGEABLE,
+            AutoMerge::DRAFT,
+            AutoMerge::NOT_ALLOWED,
+        ] {
+            let held = present(
+                status(false, Some(reason), Some(Review::unreviewed())),
+                &row(true),
+            );
+            assert_eq!(held.auto_merge.unavailable, None, "{reason}");
+        }
+    }
+
+    #[test]
     fn what_stops_zone_merging_it_still_stands() {
-        for reason in [AutoMerge::NOT_ALLOWED, AutoMerge::DRAFT] {
+        for reason in [AutoMerge::DRAFT, AutoMerge::SETTLED] {
             let offered = present(
                 status(false, Some(reason), Some(Review::unreviewed())),
                 &row(false),
             );
             assert_eq!(offered.auto_merge.unavailable.as_deref(), Some(reason));
         }
-        for reason in [AutoMerge::FORBIDDEN, AutoMerge::UNREAD] {
+        for reason in [
+            AutoMerge::NOT_ALLOWED,
+            AutoMerge::FORBIDDEN,
+            AutoMerge::UNREAD,
+        ] {
             let offered = present(
                 status(false, Some(reason), Some(Review::unreviewed())),
                 &row(false),
@@ -328,5 +383,54 @@ mod tests {
     fn with_review_off_auto_merge_is_githubs_alone() {
         let off = status(false, Some(AutoMerge::MERGEABLE), None);
         assert_eq!(present(off.clone(), &row(true)), off);
+    }
+
+    #[tokio::test]
+    async fn turning_the_review_off_lets_go_of_a_merge_zone_held_and_says_so() {
+        let pool = sqlx::PgPool::connect(
+            &std::env::var("TEST_DATABASE_URL").expect("isolated test database"),
+        )
+        .await
+        .expect("the test database accepts connections");
+        let chat = crate::db::chats::create_chat(&pool, None, "Changes", "qwen3:8b", false, true)
+            .await
+            .expect("a chat");
+        let recorded = chat_pull_requests::record(
+            &pool,
+            &chat_pull_requests::NewPullRequest {
+                chat_id: chat.id,
+                owner: "acme",
+                repo: "widgets",
+                number: 7,
+                url: "https://github.com/acme/widgets/pull/7",
+                title: None,
+                source_id: None,
+                opened_by: None,
+            },
+        )
+        .await
+        .expect("the pull request");
+        let mut held = chat_pull_requests::set_auto_merge(&pool, chat.id, recorded.id, true)
+            .await
+            .expect("the hold")
+            .expect("the pull request");
+        let mut config = crate::state::test_config();
+        config.auto.chat_review = false;
+        let state = AppState::new(config, pool.clone(), None);
+
+        forsake(&state, &mut held, &status(false, None, None)).await;
+
+        assert!(
+            !held.auto_merge,
+            "turning the review on again merges nothing"
+        );
+        let told: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE chat_id = $1 AND content LIKE 'Zone no longer holds%'",
+        )
+        .bind(chat.id)
+        .fetch_one(&pool)
+        .await
+        .expect("the count");
+        assert_eq!(told, 1);
     }
 }

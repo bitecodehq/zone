@@ -1320,6 +1320,46 @@ async fn a_merge_zone_holds_never_goes_through_on_a_head_whose_review_found_some
 }
 
 #[tokio::test]
+async fn a_merge_zone_holds_is_not_made_on_a_head_that_moved_since_its_review() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    let mut reviewed_head = detail(&github, false);
+    reviewed_head["mergeable_state"] = json!("clean");
+    let mut moved = reviewed_head.clone();
+    moved["head"]["sha"] = json!("fedcba9876543210fedcba9876543210fedcba98");
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reviewed_head))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .with_priority(2)
+        .mount(&github)
+        .await;
+    automate(&github, Automation::default()).await;
+    comment(&github, 0).await;
+    discuss(&github, &[true]).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, NUMBER)).await;
+    reviewed(&workspace, id, Verdict::Approve, Vec::new()).await;
+
+    workspace.listed(&workspace.token).await;
+
+    assert_eq!(
+        merges_asked_for(&github).await,
+        0,
+        "a head nobody reviewed was merged on the strength of the one before it"
+    );
+}
+
+#[tokio::test]
 async fn a_merge_zone_holds_goes_through_once_its_heads_review_found_nothing() {
     let github = MockServer::start().await;
     describe(&github, false).await;
