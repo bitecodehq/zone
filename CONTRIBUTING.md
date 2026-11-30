@@ -527,6 +527,21 @@ When adding features, update:
 - Link to external documentation
 - Warn about security implications
 
+## Releasing
+
+Releases are immutable once published: GitHub refuses any asset added afterwards. The **Release** workflow therefore builds into a draft and publishes it last, once every asset is attached.
+
+```sh
+git tag v1.2.3 <commit on main whose CI is green>
+git push origin v1.2.3
+gh release create v1.2.3 --draft --verify-tag --title 'Zone 1.2.3' --notes-file notes.md
+gh workflow run release.yml -f tag=v1.2.3
+```
+
+Skipping `gh release create` is fine: the workflow then drafts the release with generated notes. Never publish the draft by hand. A tag whose release is already published can't be released again, so fix forward with the next version.
+
+LTS tags (`vX.Y.Z-lts`) follow [docs/LTS.md](docs/LTS.md) instead.
+
 ## Getting Help
 
 - **Issues**: Search existing issues or open a new one

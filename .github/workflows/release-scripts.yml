@@ -7,11 +7,13 @@ on:
       - '.github/scripts/**'
       - '.github/workflows/release.yml'
       - '.github/workflows/release-scripts.yml'
+      - '.github/workflows/mobile.yml'
   pull_request:
     paths:
       - '.github/scripts/**'
       - '.github/workflows/release.yml'
       - '.github/workflows/release-scripts.yml'
+      - '.github/workflows/mobile.yml'
 
 permissions:
   contents: read
@@ -22,7 +24,7 @@ concurrency:
 
 jobs:
   package:
-    name: Linux packaging
+    name: Release scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,3 +32,5 @@ jobs:
           persist-credentials: false
       - name: Verify the Linux release layout
         run: bash .github/scripts/test-package-linux.sh
+      - name: Verify the draft release guard
+        run: bash .github/scripts/test-draft-release.sh
