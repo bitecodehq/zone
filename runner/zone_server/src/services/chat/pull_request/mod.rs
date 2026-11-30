@@ -7,10 +7,13 @@ mod auto_merge;
 mod cache;
 mod changes;
 mod checks;
+mod complaint;
 mod connection;
 mod credential;
 mod detection;
 mod error;
+mod held;
+mod material;
 mod merge;
 mod mergeable;
 mod observation;
@@ -19,6 +22,8 @@ mod opened;
 mod push;
 mod reading;
 mod recorder;
+mod review;
+mod reviewer;
 mod state;
 mod status;
 mod threads;
@@ -26,7 +31,9 @@ mod tracked;
 
 use abnegate_secret::SecretValue;
 use abnegate_vcs::pull_request::{Excerpt, PullRequestState};
-use abnegate_vcs::{CommitSha, MergeMethod, PullRequestReference, PullRequestService};
+use abnegate_vcs::{
+    CommitSha, IssueComment, MergeMethod, PullRequestReference, PullRequestService,
+};
 use futures::{StreamExt, stream};
 use uuid::Uuid;
 
@@ -46,6 +53,8 @@ pub use mergeable::Mergeable;
 pub use opened::Opened;
 pub use push::push;
 pub use recorder::{Recorder, record};
+pub use review::Review;
+pub use reviewer::PULL_REQUEST_REVIEW;
 pub use state::State;
 pub use status::Status;
 pub use threads::Threads;
@@ -111,9 +120,23 @@ pub async fn track(
             status,
             branch,
             head,
+            comments,
             ..
         }) => {
+            let review = reviewer::consider(
+                state,
+                workspace_id,
+                &row,
+                &status,
+                &head,
+                comments.as_deref(),
+            )
+            .await;
+            held::forsake(state, &mut row, &status).await;
+            let status = held::present(status.reviewed(review), &row);
+            let status = held::hold(state, workspace_id, &mut row, status).await;
             remember(state, &row, &status).await;
+            held::merge(state, workspace_id, &row, &status).await;
             auto_fix::consider(state, workspace_id, &mut row, &status, &branch, &head).await;
             Some(status)
         }
@@ -144,7 +167,9 @@ pub async fn set_draft(
     Ok(())
 }
 
-/// Turns GitHub's auto-merge on or off for the pull request.
+/// Turns auto-merge on or off for the pull request: GitHub's own, or while
+/// Zone reviews every head, Zone's merge once the head is reviewed, since
+/// GitHub's would not wait for that review.
 pub async fn set_auto_merge(
     state: &AppState,
     workspace_id: Uuid,
@@ -152,11 +177,39 @@ pub async fn set_auto_merge(
     enabled: bool,
 ) -> Result<(), Error> {
     let open = open(state, workspace_id, row).await?;
-    if open.status.auto_merge.enabled != enabled {
+    if open.status.review.is_some() {
+        held::set(state, &open, row, enabled).await?;
+    } else if open.status.auto_merge.enabled != enabled {
         changes::set_auto_merge(&open, enabled).await?;
     }
     state.pull_request_statuses().forget(row.id);
     Ok(())
+}
+
+/// Turns GitHub's own auto-merge off for the pull request, whatever Zone holds.
+async fn release(state: &AppState, workspace_id: Uuid, row: &PullRequestRow) -> Result<(), Error> {
+    let open = open(state, workspace_id, row).await?;
+    if open.status.auto_merge.enabled {
+        changes::set_auto_merge(&open, false).await?;
+    }
+    state.pull_request_statuses().forget(row.id);
+    Ok(())
+}
+
+/// Merges the pull request at the head it is read at now, provided that head's
+/// review does not hold it back.
+async fn merge_reviewed(
+    state: &AppState,
+    workspace_id: Uuid,
+    row: &PullRequestRow,
+) -> Result<(), Error> {
+    let open = open(state, workspace_id, row).await?;
+    if let Some(holding) = open.status.review.as_ref().and_then(Review::holding) {
+        return Err(Error::Refused(holding));
+    }
+    let merged = changes::merge(&open).await;
+    state.pull_request_statuses().forget(row.id);
+    merged
 }
 
 /// Merges the pull request on GitHub, at the head it was last read at.
@@ -239,6 +292,8 @@ async fn open(state: &AppState, workspace_id: Uuid, row: &PullRequestRow) -> Res
     if !status.open() {
         return Err(Error::Refused(AutoMerge::SETTLED.to_string()));
     }
+    let review = reviewer::read(state, row, &status, &head).await;
+    let status = held::present(status.reviewed(review), row);
     Ok(Open {
         service,
         reference,
@@ -300,6 +355,11 @@ async fn resolved(
 
 async fn remember(state: &AppState, row: &PullRequestRow, status: &Status) {
     state.pull_request_statuses().put(row.id, status.clone());
+    if status.state == State::Merged
+        && let Err(error) = chat_pull_requests::settle(state.db(), row.id).await
+    {
+        tracing::warn!(pull_request = %row.id, %error, "could not record that a pull request merged");
+    }
     if row.title.as_deref() != Some(status.title.as_str())
         && let Err(error) = chat_pull_requests::retitle(state.db(), row.id, &status.title).await
     {
@@ -353,6 +413,9 @@ async fn observe(
         threads(service, reference, token, row, reading),
         comments(service, reference, token, row, reading),
     );
+    let count = comments
+        .as_ref()
+        .and_then(|comments| u32::try_from(comments.len()).ok());
     let draft_unavailable = match lifecycle {
         State::Open => None,
         State::Closed | State::Merged => Some(AutoMerge::SETTLED.to_string()),
@@ -372,13 +435,15 @@ async fn observe(
             draft_unavailable,
             merge_unavailable,
             threads,
-            comments,
+            comments: count,
+            review: None,
             observed_at: chrono::Utc::now(),
         },
         node_id: detail.node_id,
         head: detail.head_sha,
         branch: detail.head,
         methods,
+        comments,
     })
 }
 
@@ -420,21 +485,21 @@ async fn threads(
     }
 }
 
-/// How many comments the pull request's conversation carries, which is where
-/// a review bot like CodeRabbit posts its walkthrough rather than as an
-/// inline review comment.
+/// The comments the pull request's conversation carries, which is where a
+/// review bot like CodeRabbit posts its walkthrough rather than as an inline
+/// review comment.
 async fn comments(
     service: &PullRequestService,
     reference: &PullRequestReference,
     token: &SecretValue,
     row: &PullRequestRow,
     reading: Reading,
-) -> Option<u32> {
+) -> Option<Vec<IssueComment>> {
     if reading == Reading::Change {
         return None;
     }
     match service.fetch_issue_comments(reference, token).await {
-        Ok(comments) => u32::try_from(comments.len()).ok(),
+        Ok(comments) => Some(comments),
         Err(error) => {
             tracing::debug!(pull_request = %row.id, %error, "could not read a pull request's conversation comments");
             None
@@ -522,6 +587,7 @@ mod tests {
             auto_fix_run_id: None,
             auto_fix_by: None,
             auto_fix_head: None,
+            auto_merge: false,
             auto_fixing: false,
             offline: false,
         }
@@ -558,7 +624,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count, None);
+        assert!(count.is_none());
     }
 
     #[tokio::test]
@@ -581,7 +647,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count, None);
+        assert!(count.is_none());
     }
 
     #[tokio::test]
@@ -619,7 +685,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count, Some(2));
+        assert_eq!(count.map(|comments| comments.len()), Some(2));
     }
 
     #[tokio::test]

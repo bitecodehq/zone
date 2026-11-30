@@ -886,6 +886,10 @@ pub struct AutoProjectConfig {
     pub review_bots: Vec<String>,
     /// How long to wait for an expected bot to review a new head.
     pub bot_review_grace_secs: u64,
+    /// Review every head of a pull request a chat opened that no review bot
+    /// summarised, with a model other than the one that wrote it, and hold the
+    /// head back from merging until that review finds nothing.
+    pub chat_review: bool,
     /// How long checks may stay silent on a head before they count as absent.
     pub checks_grace_secs: u64,
     /// How long checks may stay pending before the project pauses.
@@ -915,6 +919,7 @@ impl Default for AutoProjectConfig {
             review_models: Vec::new(),
             review_bots: Vec::new(),
             bot_review_grace_secs: 600,
+            chat_review: true,
             checks_grace_secs: 120,
             checks_timeout_secs: 3600,
             admin_merge: true,
@@ -939,6 +944,7 @@ impl AutoProjectConfig {
             review_models: env_list("ZONE_AUTO_REVIEW_MODELS"),
             review_bots: env_list("ZONE_AUTO_REVIEW_BOTS"),
             bot_review_grace_secs: env_u64("ZONE_AUTO_BOT_REVIEW_GRACE_SECS", 600, 60, 3600),
+            chat_review: env_truthy("ZONE_CHAT_PULL_REQUEST_REVIEW", true),
             checks_grace_secs: env_u64("ZONE_AUTO_CHECKS_GRACE_SECS", 120, 30, 1800),
             checks_timeout_secs: env_u64("ZONE_AUTO_CHECKS_TIMEOUT_SECS", 3600, 300, 86_400),
             admin_merge: env_truthy("ZONE_AUTO_ADMIN_MERGE", true),

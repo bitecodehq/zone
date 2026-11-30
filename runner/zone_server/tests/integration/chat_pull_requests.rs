@@ -27,6 +27,8 @@ use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zone_server::config::{Config, ModelBackend};
+use zone_server::db::auto_projects::Finding;
+use zone_server::db::chat_pull_request_reviews::{self, Judged, Verdict};
 use zone_server::db::chat_pull_requests::{self, NewPullRequest};
 use zone_server::db::workspace_members::WorkspaceRole;
 use zone_server::db::{github_installations, sources, workspaces};
@@ -312,7 +314,17 @@ async fn member(client: &TestClient) -> (String, Uuid) {
     (token, workspace)
 }
 
+/// A server whose GitHub is `github`, with Zone's own review of every head
+/// off, so that auto-merge is GitHub's alone.
 fn config(github: &MockServer, database: String) -> Config {
+    let mut config = reviewing(github, database);
+    config.auto.chat_review = false;
+    config
+}
+
+/// A server whose GitHub is `github`, reviewing every head of a chat's pull
+/// request itself.
+fn reviewing(github: &MockServer, database: String) -> Config {
     let mut config = github_app::config_for(github);
     config.database_url = database;
     config.comfyui.enabled = false;
@@ -776,7 +788,7 @@ async fn zones_own_tool_records_the_pull_request_it_opens_with_its_status() {
     assert_eq!(status["mergeable"], "blocked");
     assert_eq!(
         status["auto_merge"],
-        json!({"enabled": false, "unavailable": null})
+        json!({"enabled": false, "held": false, "unavailable": null})
     );
     assert_eq!(status["draft_unavailable"], Value::Null);
     assert_eq!(status["threads"], json!({"open": 2, "resolved": 1}));
@@ -1138,7 +1150,7 @@ async fn merge_when_ready_sets_auto_merge_on_github_and_lists_it_as_enabled() {
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(
         changed["status"]["auto_merge"],
-        json!({"enabled": true, "unavailable": null}),
+        json!({"enabled": true, "held": false, "unavailable": null}),
         "{changed}"
     );
     let listed = workspace.listed(&workspace.token).await;
@@ -1151,6 +1163,237 @@ async fn merge_when_ready_sets_auto_merge_on_github_and_lists_it_as_enabled() {
         json!({"open": 0, "resolved": 1}),
         "{listed}"
     );
+}
+
+#[tokio::test]
+async fn merge_when_ready_holds_the_merge_for_zones_review_rather_than_setting_githubs() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    automate(&github, Automation::default()).await;
+    comment(&github, 0).await;
+    discuss(&github, &[true]).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, 12)).await;
+
+    let (status, changed) = workspace.update(id, json!({"auto_merge": true})).await;
+
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(
+        changed["status"]["auto_merge"],
+        json!({"enabled": false, "held": true, "unavailable": null}),
+        "{changed}"
+    );
+    assert_eq!(changed["status"]["review"]["phase"], "waiting", "{changed}");
+    assert!(
+        mutations(&github).await.is_empty(),
+        "GitHub was asked to merge a head nobody reviewed"
+    );
+}
+
+#[tokio::test]
+async fn githubs_auto_merge_on_an_unreviewed_head_is_turned_off_and_zone_holds_the_merge() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    let enabled = Automation {
+        enabled: true,
+        ..Automation::default()
+    };
+    automation_read()
+        .respond_with(enabled.answer())
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    automate(&github, Automation::default()).await;
+    mutation(&github, "disablePullRequestAutoMerge", json!({"id": NODE})).await;
+    comment(&github, 0).await;
+    discuss(&github, &[]).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, 12)).await;
+
+    let listed = workspace.listed(&workspace.token).await;
+
+    assert_eq!(
+        listed[0]["status"]["auto_merge"],
+        json!({"enabled": false, "held": true, "unavailable": null}),
+        "{listed}"
+    );
+    let row = chat_pull_requests::get(workspace.state.db(), workspace.chat, id)
+        .await
+        .expect("the read")
+        .expect("the pull request");
+    assert!(
+        row.auto_merge,
+        "Zone holds the merge the person asked GitHub for"
+    );
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE chat_id = $1 AND metadata->>'source' = 'pull_request_review'",
+    )
+    .bind(workspace.chat)
+    .fetch_one(workspace.state.db())
+    .await
+    .expect("the count");
+    assert_eq!(told, 1, "the chat is told why auto-merge came off");
+    github.verify().await;
+}
+
+/// GitHub describing pull request 12 as `describe` does, but clean to merge.
+async fn clean(github: &MockServer) {
+    let mut detail = detail(github, false);
+    detail["mergeable_state"] = json!("clean");
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/12"))
+        .and(header("Authorization", format!("Bearer {GITHUB_TOKEN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .with_priority(1)
+        .mount(github)
+        .await;
+}
+
+/// Pull request `id` of `workspace`, with Zone holding its merge and its head
+/// reviewed by a model that reached `verdict` with `findings`.
+async fn reviewed(workspace: &Workspace, id: Uuid, verdict: Verdict, findings: Vec<Finding>) {
+    let pool = workspace.state.db();
+    chat_pull_requests::set_auto_merge(pool, workspace.chat, id, true)
+        .await
+        .expect("the hold")
+        .expect("the pull request");
+    chat_pull_request_reviews::sight(pool, id, HEAD, false)
+        .await
+        .expect("the sighting");
+    let claimed = chat_pull_request_reviews::claim(pool, id, HEAD, Duration::ZERO)
+        .await
+        .expect("the claim")
+        .expect("the review");
+    chat_pull_request_reviews::finish(
+        pool,
+        claimed.id,
+        &Judged {
+            reviewer: "gemma3:27b".to_string(),
+            verdict,
+            summary: "Read it.".to_string(),
+            findings,
+        },
+    )
+    .await
+    .expect("the verdict")
+    .expect("the review was running");
+}
+
+#[tokio::test]
+async fn a_merge_zone_holds_never_goes_through_on_a_head_whose_review_found_something() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    clean(&github).await;
+    automate(&github, Automation::default()).await;
+    comment(&github, 0).await;
+    discuss(&github, &[true]).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, NUMBER)).await;
+    let finding = Finding {
+        id: "r1-1".to_string(),
+        severity: "major".to_string(),
+        file: Some("src/widgets.rs".to_string()),
+        line: Some(1),
+        title: "Widget has no fields".to_string(),
+        detail: "Give it some.".to_string(),
+        thread_id: None,
+        reviewer: None,
+    };
+    reviewed(&workspace, id, Verdict::RequestChanges, vec![finding]).await;
+
+    let listed = workspace.listed(&workspace.token).await;
+
+    assert_eq!(merges_asked_for(&github).await, 0, "{listed}");
+    let review = &listed[0]["status"]["review"];
+    assert_eq!(review["phase"], "reviewed", "{listed}");
+    assert_eq!(review["findings"][0]["title"], "Widget has no fields");
+}
+
+#[tokio::test]
+async fn a_merge_zone_holds_is_not_made_on_a_head_that_moved_since_its_review() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    let mut reviewed_head = detail(&github, false);
+    reviewed_head["mergeable_state"] = json!("clean");
+    let mut moved = reviewed_head.clone();
+    moved["head"]["sha"] = json!("fedcba9876543210fedcba9876543210fedcba98");
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reviewed_head))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .with_priority(2)
+        .mount(&github)
+        .await;
+    automate(&github, Automation::default()).await;
+    comment(&github, 0).await;
+    discuss(&github, &[true]).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, NUMBER)).await;
+    reviewed(&workspace, id, Verdict::Approve, Vec::new()).await;
+
+    workspace.listed(&workspace.token).await;
+
+    assert_eq!(
+        merges_asked_for(&github).await,
+        0,
+        "a head nobody reviewed was merged on the strength of the one before it"
+    );
+}
+
+#[tokio::test]
+async fn a_merge_zone_holds_goes_through_once_its_heads_review_found_nothing() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    clean(&github).await;
+    automate(&github, Automation::default()).await;
+    comment(&github, 0).await;
+    discuss(&github, &[true]).await;
+    merge_request(
+        &github,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "sha": HEAD,
+            "merged": true,
+            "message": "Pull Request successfully merged",
+        })),
+    )
+    .await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(reviewing(&github, database), pool).await;
+    workspace.connect_github().await;
+    let id = workspace.record(&link(&github, NUMBER)).await;
+    reviewed(&workspace, id, Verdict::Approve, Vec::new()).await;
+
+    workspace.listed(&workspace.token).await;
+
+    assert_eq!(merges_asked_for(&github).await, 1);
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE chat_id = $1 AND content LIKE 'Merged %'",
+    )
+    .bind(workspace.chat)
+    .fetch_one(workspace.state.db())
+    .await
+    .expect("the count");
+    assert_eq!(told, 1, "the chat is told Zone merged it");
 }
 
 /// GitHub answering the merge of pull request 12 with `response`, once.
@@ -1301,7 +1544,7 @@ async fn cancelling_auto_merge_takes_it_off_on_github() {
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(
         changed["status"]["auto_merge"],
-        json!({"enabled": false, "unavailable": null}),
+        json!({"enabled": false, "held": false, "unavailable": null}),
         "{changed}"
     );
 }
@@ -1356,7 +1599,7 @@ async fn ready_for_review_takes_a_draft_out_of_draft_on_github() {
     assert_eq!(listed[0]["status"]["draft"], true, "{listed}");
     assert_eq!(
         listed[0]["status"]["auto_merge"],
-        json!({"enabled": false, "unavailable": AutoMerge::DRAFT}),
+        json!({"enabled": false, "held": false, "unavailable": AutoMerge::DRAFT}),
         "{listed}"
     );
     let (status, changed) = workspace.update(id, json!({"draft": false})).await;
@@ -1410,7 +1653,7 @@ async fn a_repository_without_auto_merge_refuses_before_github_is_asked() {
     let listed = workspace.listed(&workspace.token).await;
     assert_eq!(
         listed[0]["status"]["auto_merge"],
-        json!({"enabled": false, "unavailable": AutoMerge::NOT_ALLOWED}),
+        json!({"enabled": false, "held": false, "unavailable": AutoMerge::NOT_ALLOWED}),
         "{listed}"
     );
     let (status, refused) = workspace.update(id, json!({"auto_merge": true})).await;
@@ -1476,7 +1719,7 @@ async fn auto_merge_reads_as_unknown_when_github_will_not_describe_it() {
     assert_eq!(listed[0]["status"]["state"], "open", "{listed}");
     assert_eq!(
         listed[0]["status"]["auto_merge"],
-        json!({"enabled": false, "unavailable": AutoMerge::UNREAD}),
+        json!({"enabled": false, "held": false, "unavailable": AutoMerge::UNREAD}),
         "{listed}"
     );
     assert_eq!(listed[0]["status"]["draft_unavailable"], Value::Null);
@@ -1939,7 +2182,7 @@ async fn a_pull_request_opened_through_an_installation_is_listed_with_a_minted_t
     assert_eq!(listed[0]["status"]["state"], "open", "{listed}");
     assert_eq!(
         listed[0]["status"]["auto_merge"],
-        json!({"enabled": false, "unavailable": null}),
+        json!({"enabled": false, "held": false, "unavailable": null}),
         "{listed}"
     );
 }

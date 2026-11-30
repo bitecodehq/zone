@@ -128,6 +128,14 @@ pub async fn insert(pool: &PgPool, app: &NewApp<'_>) -> DbResult<AppRow> {
     .await
 }
 
+/// The account of every App this deployment registered, which GitHub names
+/// `<slug>[bot]` on whatever it writes.
+pub async fn slugs(pool: &PgPool) -> DbResult<Vec<String>> {
+    sqlx::query_scalar("SELECT DISTINCT slug FROM github_apps")
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn list(pool: &PgPool, organization_id: Uuid) -> DbResult<Vec<AppRow>> {
     sqlx::query_as::<_, AppRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM github_apps WHERE organization_id = $1 ORDER BY created_at, id"

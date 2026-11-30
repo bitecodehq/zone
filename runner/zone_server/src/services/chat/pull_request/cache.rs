@@ -80,6 +80,7 @@ mod tests {
             merge_unavailable: None,
             threads: Some(Threads::default()),
             comments: Some(0),
+            review: None,
             observed_at: Utc::now(),
         }
     }

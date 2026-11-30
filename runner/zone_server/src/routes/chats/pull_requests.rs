@@ -80,6 +80,7 @@ pub async fn update(
         pull_request::set_auto_merge(&state, workspace, &row, enabled)
             .await
             .map_err(refused)?;
+        row = owned(&state, chat.id, row.id).await?;
     }
     if let Some(enabled) = request.auto_fix {
         row = pull_request::set_auto_fix(&state, chat.id, &row, enabled, user(&auth)?)

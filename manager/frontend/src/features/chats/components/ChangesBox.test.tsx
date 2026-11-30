@@ -44,11 +44,12 @@ const STATUS: PullRequestStatus = {
   changed_files: 2,
   checks: 'passing',
   mergeable: 'blocked',
-  auto_merge: { enabled: false, unavailable: null },
+  auto_merge: { enabled: false, held: false, unavailable: null },
   draft_unavailable: null,
   merge_unavailable: null,
   threads: null,
   comments: null,
+  review: null,
   observed_at: '2026-11-05T10:00:00Z',
 };
 
@@ -155,6 +156,30 @@ describe('ChangesBox', () => {
     expect(threads.querySelector('.chat-change-threads-resolved')).toHaveTextContent('0');
   });
 
+  it("shows Zone's review of the head beside its review threads", async () => {
+    await shown([
+      withStatus({
+        threads: { open: 0, resolved: 0 },
+        review: {
+          phase: 'reviewed',
+          reviewer: 'gemma3:27b',
+          verdict: 'request_changes',
+          summary: null,
+          findings: [
+            { id: 'r1-1', severity: 'major', title: 'Tax is ignored', detail: '' },
+            { id: 'r1-2', severity: 'minor', title: 'Name the total', detail: '' },
+          ],
+          reason: null,
+          reviewed_at: '2026-11-05T10:05:00Z',
+        },
+      }),
+    ]);
+
+    const review = screen.getByRole('img', { name: 'Reviewed: 2 findings' });
+    expect(review).toHaveTextContent('2 findings');
+    expect(review.previousElementSibling).toHaveClass('chat-change-threads');
+  });
+
   it('shows no count at all when GitHub could not be asked for either', async () => {
     await shown([withStatus({ threads: null, comments: null })]);
 
@@ -195,7 +220,7 @@ describe('ChangesBox', () => {
 
   it('turns auto-merge on, and off again once it is on', async () => {
     mockUpdateChatPullRequest.mockResolvedValue(
-      withStatus({ auto_merge: { enabled: true, unavailable: null } })
+      withStatus({ auto_merge: { enabled: true, held: false, unavailable: null } })
     );
     await shown([OPEN]);
 
@@ -213,6 +238,19 @@ describe('ChangesBox', () => {
     fireEvent.click(menuItem('Cancel auto-merge'));
     await settleMenu();
     expect(mockUpdateChatPullRequest).toHaveBeenLastCalledWith('chat-1', 'pr-1', {
+      auto_merge: false,
+    });
+  });
+
+  it('reads a merge Zone holds for its review as auto-merge, and cancels it', async () => {
+    await shown([withStatus({ auto_merge: { enabled: false, held: true, unavailable: null } })]);
+
+    expect(screen.getByText('Auto-merge')).toHaveAttribute(
+      'title',
+      "Zone merges it once its checks pass and Zone's review of its head finds nothing to change."
+    );
+    await chooseMenuItem(MENU, 'Cancel auto-merge');
+    expect(mockUpdateChatPullRequest).toHaveBeenCalledWith('chat-1', 'pr-1', {
       auto_merge: false,
     });
   });
@@ -351,6 +389,7 @@ describe('ChangesBox', () => {
       withStatus({
         auto_merge: {
           enabled: false,
+          held: false,
           unavailable: 'Auto-merge is turned off for this repository.',
         },
       }),
@@ -370,7 +409,7 @@ describe('ChangesBox', () => {
     const reason = "This source's token cannot change it.";
     await shown([
       withStatus({
-        auto_merge: { enabled: false, unavailable: reason },
+        auto_merge: { enabled: false, held: false, unavailable: reason },
         draft_unavailable: reason,
       }),
     ]);
@@ -438,7 +477,7 @@ describe('ChangesBox', () => {
   });
 
   it('shows auto-merge only on an open pull request GitHub has it set on', async () => {
-    const enabled = { enabled: true, unavailable: null };
+    const enabled = { enabled: true, held: false, unavailable: null };
     await shown([
       withStatus({ auto_merge: enabled }),
       { ...withStatus({ state: 'merged', auto_merge: enabled }), id: 'pr-2', number: 13 },

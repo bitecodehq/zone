@@ -66,6 +66,14 @@ describe('AutomationBadge', () => {
     expect(badge).toHaveTextContent('Written by auto-fix as it worked on a pull request');
   });
 
+  it("labels what Zone's independent review of a pull request wrote", () => {
+    render(<AutomationBadge metadata={{ source: 'pull_request_review' }} />);
+
+    const badge = screen.getByTestId('automation-badge');
+    expect(badge).toHaveTextContent('Review');
+    expect(badge).toHaveTextContent("Written by Zone's independent review of a pull request");
+  });
+
   it('labels the notice a finished task run left, and how it ended', () => {
     render(<AutomationBadge metadata={{ source: 'task_run', status: 'failed' }} />);
 

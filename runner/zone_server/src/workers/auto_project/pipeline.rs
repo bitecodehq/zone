@@ -55,6 +55,7 @@ use super::driver::Drive;
 use super::notification;
 use super::notification::MergeReport;
 use super::review;
+use super::review::Assignment;
 use super::review::Outcome;
 use super::review::ReviewError;
 use super::review::ReviewRequest;
@@ -809,7 +810,7 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
             venue.backend,
             pr.clone(),
             ReviewRequest {
-                task: &step.row,
+                task: Assignment::from(&step.row),
                 brief: step.drive.project.brief.as_ref(),
                 pull: &pull,
                 diff: diff.to_string(),

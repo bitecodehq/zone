@@ -1,7 +1,8 @@
 //! Reading the pull requests chats watch, without waiting to be asked.
 //!
-//! Auto-fix acts on a status read, and until this sweep existed the only
-//! thing that read a chat's pull requests was the chat panel asking for them.
+//! Auto-fix and Zone's review of each head act on a status read, and until
+//! this sweep existed the only thing that read a chat's pull requests was the
+//! chat panel asking for them.
 //! A check that started failing while nobody was looking, or a conflict that
 //! appeared after a merge to the base branch, reached zone only when somebody
 //! next opened that chat.
@@ -39,7 +40,8 @@ const CONCURRENT_READS: usize = 4;
 /// A pull request that could not be read leaves the others alone. The
 /// complaint is still there on the next pass if it was real.
 pub async fn run_cycle(state: &AppState) -> DbResult<usize> {
-    let watching = chat_pull_requests::watching(state.db()).await?;
+    let watching =
+        chat_pull_requests::watching(state.db(), state.config().auto.chat_review).await?;
     let read = stream::iter(watching)
         .map(|watching| {
             let id = watching.row.id;

@@ -5991,7 +5991,7 @@ describe('ChatsPage', () => {
         changed_files: 1,
         checks: 'passing' as const,
         mergeable: 'clean' as const,
-        auto_merge: { enabled: false, unavailable: null },
+        auto_merge: { enabled: false, held: false, unavailable: null },
         threads: { open: 0, resolved: 0 },
         comments: null,
         draft_unavailable: null,

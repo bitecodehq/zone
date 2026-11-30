@@ -2526,6 +2526,10 @@ On Claude Code, an auto project's runs, reviews and summaries run with no one wa
 - **Default**: `600` (60–3600)
 - **Description**: How long to wait for an expected bot to review a head, measured from when the head's checks passed, before asking it with its trigger comment; then the same again from the moment it was asked, before going on without it.
 
+### `ZONE_CHAT_PULL_REQUEST_REVIEW`
+- **Default**: `true`
+- **Description**: Review every head of a pull request a chat opened that no review bot reviewed. Once a status read finds a head's checks passing and `ZONE_AUTO_BOT_REVIEW_GRACE_SECS` has passed since, with no review summary from a `[bot]` account naming that head, one review of it runs in the background, exactly once per head however many servers read it. A summary from this deployment's own GitHub App, which a chat's agent comments through, or from `github-actions`, which the change itself can define, does not count. A review that reaches no verdict is tried again 15 minutes later, at most three times for one head. It runs on the reviewers `ZONE_AUTO_REVIEW_MODELS` and the workspace's AI settings name, never on the model that wrote the change while another is available (`ZONE_AUTO_REVIEW_REQUIRE_DISTINCT_MODEL` applies as it does to auto projects), and an unreachable or unfunded reviewer is handled the same way. Its verdict is said in the chat and shown on the pull request's row. Until a review of the current head approves with no findings, the pull request is not ready to merge, and with auto-fix on the findings start a fix run as its brief, for at most `ZONE_AUTO_MAX_REVIEW_ROUNDS` reviewed heads. GitHub's auto-merge would merge a head as soon as its checks pass, before that review, so **Merge when ready** has Zone hold the merge itself instead: a status read that finds the pull request ready to merge, its head's review included, merges it at that head and says so in the chat. GitHub's auto-merge set on GitHub itself and found on a head that has not cleared its review is turned off, with a note in the chat, and Zone holds the merge in its place; the background sweep reads every five minutes, so a head whose checks pass in between can still be merged by GitHub before Zone sees it. A head a bot reviewed is left to the bot. With this on, the background sweep reads every pull request an online chat still shows, not only those that fix themselves. Merging by hand is never refused. `false` turns all of it off.
+
 ### `ZONE_AUTO_CHECKS_GRACE_SECS`
 - **Default**: `120` (30–1800)
 - **Description**: How long checks may stay silent on a head before they count as absent. Absent checks are never skipped: the project's continuous-integration task is added or waited for and the branch is refreshed to run it.
@@ -2896,7 +2900,7 @@ Need to find a specific config? Quick lookup:
 - **Performance**: LITELLM_WORKERS, LITELLM_REQUEST_TIMEOUT, LITELLM_ROUTER_TIMEOUT
 - **Search**: SEARCH_ENABLE_WEB_SEARCH, SEARCH_*, SEARXNG_*
 - **MCP / magents**: ZONE_MCP_ENABLED, ZONE_MCP_AUTO_CONNECT, ZONE_MCP_AUTO_MAGENTS, ZONE_MCP_CONFIG, ZONE_MCP_SERVERS, ZONE_MCP_COMMANDS
-- **Auto projects**: ZONE_AUTO_ENABLED, ZONE_AUTO_PARALLEL_TASKS, ZONE_AUTO_REVIEW_MODELS, ZONE_AUTO_REVIEW_BOTS, ZONE_AUTO_ADMIN_MERGE, ZONE_AUTO_*
+- **Auto projects**: ZONE_AUTO_ENABLED, ZONE_AUTO_PARALLEL_TASKS, ZONE_AUTO_REVIEW_MODELS, ZONE_AUTO_REVIEW_BOTS, ZONE_AUTO_ADMIN_MERGE, ZONE_AUTO_*, ZONE_CHAT_PULL_REQUEST_REVIEW
 - **GitHub pages**: ZONE_GITHUB_PULL_REQUEST_TTL_SECONDS, ZONE_GITHUB_RELEASE_TTL_SECONDS, ZONE_GITHUB_RELEASE_WINDOW_DAYS, ZONE_GITHUB_ADMIN_MERGE
 - **Notifications**: ZONE_NOTIFY_SLACK_WEBHOOK, ZONE_NOTIFY_DISCORD_WEBHOOK, ZONE_NOTIFY_EMAIL_TO, SMTP_*
 - **Task evaluation**: ZONE_TASK_EVALUATION, ZONE_TASK_EVALUATION_CATEGORIES, ZONE_TASK_EVALUATION_TOOL_TIMEOUT_SECONDS, ZONE_TASK_EVALUATION_BUDGET_SECONDS

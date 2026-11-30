@@ -10,6 +10,7 @@ pub mod analytics;
 pub mod audit;
 pub mod auto_projects;
 pub mod chat_attached_sources;
+pub mod chat_pull_request_reviews;
 pub mod chat_pull_requests;
 pub mod chat_sources;
 pub mod chat_subagents;

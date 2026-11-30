@@ -11,6 +11,8 @@ import {
   PULL_REQUEST_CHECKS,
   PULL_REQUEST_CONNECTIONS,
   PULL_REQUEST_MERGEABILITY,
+  PULL_REQUEST_REVIEW_PHASES,
+  PULL_REQUEST_REVIEW_VERDICTS,
   PULL_REQUEST_STATES,
   REFUSALS,
 } from './types';
@@ -484,6 +486,25 @@ export const ChatSearchResponseSchema = z.object({
   total: z.number(),
 });
 
+export const PullRequestReviewFindingSchema = z.object({
+  id: z.string(),
+  severity: z.string(),
+  file: z.string().nullable().optional(),
+  line: z.number().int().nullable().optional(),
+  title: z.string(),
+  detail: z.string().catch(''),
+});
+
+export const PullRequestReviewSchema = z.object({
+  phase: z.enum(PULL_REQUEST_REVIEW_PHASES),
+  reviewer: z.string().nullable().catch(null),
+  verdict: z.enum(PULL_REQUEST_REVIEW_VERDICTS).nullable().catch(null),
+  summary: z.string().nullable().catch(null),
+  findings: tolerantArray(PullRequestReviewFindingSchema).catch([]),
+  reason: z.string().nullable().catch(null),
+  reviewed_at: z.string().nullable().catch(null),
+});
+
 export const PullRequestStatusSchema = z.object({
   title: z.string(),
   state: z.enum(PULL_REQUEST_STATES),
@@ -495,6 +516,7 @@ export const PullRequestStatusSchema = z.object({
   mergeable: z.enum(PULL_REQUEST_MERGEABILITY).catch('unknown'),
   auto_merge: z.object({
     enabled: z.boolean(),
+    held: z.boolean().catch(false),
     unavailable: z.string().nullable(),
   }),
   draft_unavailable: z.string().nullable().catch(null),
@@ -504,6 +526,7 @@ export const PullRequestStatusSchema = z.object({
     .nullable()
     .catch(null),
   comments: z.number().int().nonnegative().nullable().catch(null),
+  review: PullRequestReviewSchema.nullable().catch(null),
   observed_at: z.string(),
 });
 
