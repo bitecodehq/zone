@@ -730,7 +730,11 @@ which the signer reports as `unknown` and logs at `warn`.
 GitHub Actions assumes `zone-distribution-publisher` through OIDC. First add
 the provider `token.actions.githubusercontent.com` with audience
 `sts.amazonaws.com`, if the account doesn't have it. The trust policy admits
-only jobs running in the `distribution` environment of `bitecodehq/zone`:
+only jobs running in the `distribution` environment of `bitecodehq/zone`. The
+repository issues immutable OIDC subjects, which name the owner and repository by
+ID as well as by name, so the subject is the one
+`gh api repos/bitecodehq/zone/actions/oidc/customization/sub` reports as
+`sub_claim_prefix`, followed by `:environment:distribution`:
 
 ```json
 {
@@ -745,7 +749,7 @@ only jobs running in the `distribution` environment of `bitecodehq/zone`:
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:bitecodehq/zone:environment:distribution"
+          "token.actions.githubusercontent.com:sub": "repo:bitecodehq@359720223/zone@1126077391:environment:distribution"
         }
       }
     }
