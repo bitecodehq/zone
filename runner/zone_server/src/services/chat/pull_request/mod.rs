@@ -434,7 +434,7 @@ async fn comments(
         return None;
     }
     match service.fetch_issue_comments(reference, token).await {
-        Ok(comments) => Some(comments.len() as u32),
+        Ok(comments) => u32::try_from(comments.len()).ok(),
         Err(error) => {
             tracing::debug!(pull_request = %row.id, %error, "could not read a pull request's conversation comments");
             None
@@ -622,10 +622,6 @@ mod tests {
         assert_eq!(count, Some(2));
     }
 
-    /// A merged or closed pull request used to carry no review threads at
-    /// all, because 63b40398 stopped reading them there for cost. Both
-    /// threads and the conversation comment count have to survive that
-    /// branch now.
     #[tokio::test]
     async fn a_settled_pull_request_still_carries_its_threads_and_comments() {
         let server = MockServer::start().await;

@@ -456,6 +456,26 @@ async fn discuss(github: &MockServer, resolved: &[bool]) {
         .await;
 }
 
+/// GitHub listing `count` conversation comments on pull request 12.
+async fn comment(github: &MockServer, count: u64) {
+    let comments: Vec<Value> = (1..=count)
+        .map(|id| {
+            json!({
+                "id": id,
+                "body": "Walkthrough",
+                "html_url": format!("{}#issuecomment-{id}", link(github, 12)),
+                "created_at": "2026-11-18T00:00:00Z",
+                "user": {"login": "coderabbitai[bot]"},
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/12/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .mount(github)
+        .await;
+}
+
 /// How GitHub's GraphQL API describes pull request 12's auto-merge and
 /// draft state, and its repository's merge settings.
 #[derive(Clone, Copy)]
@@ -1567,7 +1587,7 @@ async fn review_threads_read_as_unknown_when_github_finds_no_repository_or_pull_
 }
 
 #[tokio::test]
-async fn a_merged_pull_request_is_listed_without_reading_its_review_threads() {
+async fn a_merged_pull_request_is_listed_with_its_review_threads_and_comments() {
     let github = MockServer::start().await;
     let mut merged = detail(&github, false);
     merged["state"] = json!("closed");
@@ -1577,9 +1597,34 @@ async fn a_merged_pull_request_is_listed_without_reading_its_review_threads() {
         .respond_with(ResponseTemplate::new(200).set_body_json(merged))
         .mount(&github)
         .await;
-    threads_read()
-        .respond_with(threads_answer(&[false]))
-        .expect(0)
+    discuss(&github, &[false, true]).await;
+    comment(&github, 2).await;
+    let database = context_database_url();
+    let pool = PgPool::connect(&database).await.expect("the test database");
+    let workspace = Workspace::new(config(&github, database), pool).await;
+    workspace.connect_github().await;
+    workspace.record(&link(&github, 12)).await;
+
+    let listed = workspace.listed(&workspace.token).await;
+
+    assert_eq!(listed[0]["status"]["state"], "merged", "{listed}");
+    assert_eq!(
+        listed[0]["status"]["threads"],
+        json!({"open": 1, "resolved": 1}),
+        "{listed}"
+    );
+    assert_eq!(listed[0]["status"]["comments"], 2, "{listed}");
+}
+
+#[tokio::test]
+async fn conversation_comments_read_as_unknown_when_github_will_not_list_them() {
+    let github = MockServer::start().await;
+    describe(&github, false).await;
+    automate(&github, Automation::default()).await;
+    discuss(&github, &[]).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/12/comments"))
+        .respond_with(ResponseTemplate::new(502))
         .mount(&github)
         .await;
     let database = context_database_url();
@@ -1590,8 +1635,12 @@ async fn a_merged_pull_request_is_listed_without_reading_its_review_threads() {
 
     let listed = workspace.listed(&workspace.token).await;
 
-    assert_eq!(listed[0]["status"]["state"], "merged", "{listed}");
-    assert_eq!(listed[0]["status"]["threads"], Value::Null, "{listed}");
+    assert_eq!(listed[0]["status"]["comments"], Value::Null, "{listed}");
+    assert_eq!(
+        listed[0]["status"]["threads"],
+        json!({"open": 0, "resolved": 0}),
+        "{listed}"
+    );
 }
 
 #[tokio::test]
