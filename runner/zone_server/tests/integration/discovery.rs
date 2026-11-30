@@ -13,6 +13,7 @@
 //! database.
 
 use crate::common;
+use crate::common::seat::seat;
 
 use abnegate_agent::ToolResult;
 use serde_json::{Value, json};
@@ -22,12 +23,13 @@ use zone_server::agent::discovery::{Declined, RECORD_DISCOVERY, RECORDED, REPLAC
 use zone_server::agent::memory::rules::Refusal;
 use zone_server::agent::tools::PLAN_HELD;
 use zone_server::agent::{ActionReceipt, ActionTarget, ChatTools, WorkspaceScope};
+use zone_server::db::fleet::claimant::Claimant;
 use zone_server::db::knowledge;
 use zone_server::db::knowledge::discovery::{
     CATEGORY, Kind, MAX_ENTRY_BYTES, Provenance, Source, fingerprint,
 };
 use zone_server::db::projects::{self, NewProject};
-use zone_server::db::workspace_members::{WorkspaceRole, add_member};
+use zone_server::db::workspace_members::WorkspaceRole;
 use zone_server::db::{chats, tasks, users};
 use zone_server::state::AppState;
 
@@ -174,9 +176,10 @@ impl Fixture {
             .id;
         let owner = Uuid::new_v4();
         assert!(
-            tasks::claim_task_run(&self.pool, run, owner)
+            tasks::claim_task_run(&self.pool, run, owner, Claimant::UNENFORCED)
                 .await
-                .expect("the claim is writable"),
+                .expect("the claim is writable")
+                .claimed(),
             "a fresh run is claimable"
         );
         (
@@ -198,9 +201,7 @@ impl Fixture {
         .await
         .expect("a second person")
         .id;
-        add_member(&self.pool, self.workspace, user, role, None)
-            .await
-            .expect("they join the workspace");
+        seat(&self.pool, self.workspace, user, role).await;
         self.people.push(user);
         user
     }

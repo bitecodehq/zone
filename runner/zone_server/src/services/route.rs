@@ -5,16 +5,21 @@ use std::fmt;
 use abnegate_agent_cli::AgentKind;
 use uuid::Uuid;
 use zone_core::llm::LlmBackend;
+use zone_enterprise::policy::{Denial, Effective};
+use zone_enterprise::spend::{Exhausted, Month};
 
 use crate::config::Config;
 use crate::db::ai_settings::{self, EffectiveAiSettings};
 use crate::db::chats::provider::{self, Choice};
 use crate::db::chats::{ChatRow, ChatSession};
+use crate::db::spend::budgets;
 use crate::db::workspaces;
 use crate::services::backend::{self, Continuation, Resolved, Routing};
-use crate::services::endpoint::{Endpoint, UrlError};
+use crate::services::endpoint::{Endpoint, Origin, UrlError};
+use crate::services::policy;
 use crate::services::provider::Provider;
-use crate::services::stages::Preferences;
+use crate::services::spend::{Standing, Subject, attribution};
+use crate::services::stages::{self, Preferences};
 use crate::state::AppState;
 
 /// Why a workspace's saved endpoint, or a chat's chosen provider, cannot take its completions.
@@ -38,6 +43,11 @@ pub enum Reason {
     Refused(Provider, UrlError),
     /// The model the chat chose is not one its provider's settings save.
     Unsaved(Provider),
+    /// The organization's or workspace's agent policy refuses the agent or direct provider
+    /// completions would run on, or could not be read.
+    Denied(Denial),
+    /// A hard budget covering whoever the completions are spent for is used up this month.
+    Exhausted(Exhausted),
 }
 
 impl From<UrlError> for Reason {
@@ -75,12 +85,14 @@ impl fmt::Display for Reason {
             Self::Unsaved(_) => {
                 formatter.write_str("the model this chat chose isn't saved for it in AI Settings")
             }
+            Self::Denied(denial) => clause(formatter, *denial),
+            Self::Exhausted(exhausted) => write!(formatter, "{exhausted}"),
         }
     }
 }
 
 /// `error` as a clause: without its closing period, its first letter lowercased.
-fn clause(formatter: &mut fmt::Formatter<'_>, error: UrlError) -> fmt::Result {
+fn clause(formatter: &mut fmt::Formatter<'_>, error: impl fmt::Display) -> fmt::Result {
     let sentence = error.to_string();
     let mut characters = sentence.trim_end_matches('.').chars();
     match characters.next() {
@@ -133,6 +145,24 @@ impl fmt::Display for Unusable {
                 formatter,
                 "This workspace's AI endpoint can't be used: {reason}. Check AI Settings."
             ),
+            Reason::Denied(denial) => write!(formatter, "{denial}"),
+            Reason::Exhausted(exhausted) => write!(formatter, "{exhausted}"),
+        }
+    }
+}
+
+impl Unusable {
+    pub fn denial(&self) -> Option<Denial> {
+        match self.reason {
+            Reason::Denied(denial) => Some(denial),
+            _ => None,
+        }
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        match self.reason {
+            Reason::Exhausted(exhausted) => Some(exhausted.code()),
+            _ => self.denial().map(|denial| denial.code()),
         }
     }
 }
@@ -153,6 +183,12 @@ impl From<Reason> for Unusable {
 ///
 /// A chat that chose its provider runs on that provider alone, a coding agent
 /// on that agent's logins alone, or fails: never on its workspace's provider.
+///
+/// A route read for a workspace or a chat carries the agent policy it runs under, read once,
+/// and is unusable while that policy refuses its agent or direct provider, or cannot be read.
+///
+/// Its completions over the instance's LiteLLM are spent for its workspace, or for the member
+/// whose turn they answer, and are unusable while a hard budget covering that spend is used up.
 #[derive(Clone)]
 pub struct Route {
     endpoint: Result<Endpoint, Unusable>,
@@ -162,6 +198,16 @@ pub struct Route {
     /// bounds its completions: on that provider, or on the same self-hosted
     /// endpoint chosen by name.
     windowed: bool,
+    /// The agent the instance runs completions on, when it runs them on one.
+    configured: Option<AgentKind>,
+    policy: Result<Option<Effective>, Denial>,
+    /// Whose spend the completions are, none outside a workspace's settings.
+    subject: Option<Subject>,
+    /// The used-up hard budget the completions' spend is held to.
+    exhausted: Option<Exhausted>,
+    /// Whether the completions were moved onto the instance's endpoint, so they run over HTTP
+    /// whatever agent the settings prefer.
+    http: bool,
 }
 
 #[derive(Clone)]
@@ -172,24 +218,58 @@ struct Saved {
 
 impl Route {
     pub async fn for_workspace(state: &AppState, workspace: Uuid) -> Self {
+        Self::build_workspace(state, workspace, None)
+            .await
+            .spent(state)
+            .await
+    }
+
+    /// The route `chat`'s completions take: the provider the chat chose, on
+    /// its workspace's saved keys and endpoints, else its workspace's route.
+    pub async fn for_chat(state: &AppState, chat: &ChatRow) -> Self {
+        Self::build_chat(state, chat, None).await.spent(state).await
+    }
+
+    /// [`Self::for_chat`] for a turn `user` asked for, whose spend is theirs.
+    pub async fn for_turn(state: &AppState, chat: &ChatRow, user: Uuid) -> Self {
+        Self::build_chat(state, chat, Some(user))
+            .await
+            .spent(state)
+            .await
+    }
+
+    /// [`Self::for_workspace`] for a request that sends no completions, such as checking a
+    /// model or describing a chat: its spend is neither attributed nor held to a budget, so a
+    /// used-up budget refuses it nothing.
+    pub async fn preview_workspace(state: &AppState, workspace: Uuid) -> Self {
+        Self::build_workspace(state, workspace, None).await
+    }
+
+    /// [`Self::for_chat`] for a request that sends no completions, as
+    /// [`Self::preview_workspace`].
+    pub async fn preview_chat(state: &AppState, chat: &ChatRow) -> Self {
+        Self::build_chat(state, chat, None).await
+    }
+
+    async fn build_workspace(state: &AppState, workspace: Uuid, user: Option<Uuid>) -> Self {
         match saved(state, workspace).await {
             Ok(Some((organization, settings))) => {
                 Self::new(state.config(), workspace, organization, settings)
+                    .governed(policy::load(state, organization, Some(workspace)).await)
+                    .by(user)
             }
             Ok(None) => Self::instance(state.config()),
             Err(reason) => Self::unusable(reason),
         }
     }
 
-    /// The route `chat`'s completions take: the provider the chat chose, on
-    /// its workspace's saved keys and endpoints, else its workspace's route.
-    pub async fn for_chat(state: &AppState, chat: &ChatRow) -> Self {
+    async fn build_chat(state: &AppState, chat: &ChatRow, user: Option<Uuid>) -> Self {
         let Some(workspace) = chat.workspace_id else {
             return Self::instance(state.config());
         };
         let choice = match provider::get(state.db(), chat.id).await {
             Ok(Some(choice)) => choice,
-            Ok(None) => return Self::for_workspace(state, workspace).await,
+            Ok(None) => return Self::build_workspace(state, workspace, user).await,
             Err(error) => {
                 tracing::warn!(
                     chat_id = %chat.id,
@@ -202,6 +282,8 @@ impl Route {
         match saved(state, workspace).await {
             Ok(Some((organization, settings))) => {
                 Self::choosing(state.config(), workspace, organization, &settings, choice)
+                    .governed(policy::load(state, organization, Some(workspace)).await)
+                    .by(user)
             }
             Ok(None) | Err(_) => {
                 let reason = Reason::SettingsUnreadable(choice.provider);
@@ -265,6 +347,15 @@ impl Route {
             }),
             chosen: Some(choice),
             windowed,
+            configured: config.model_backend().agent(),
+            policy: Ok(None),
+            subject: Some(Subject {
+                organization,
+                workspace,
+                user: None,
+            }),
+            exhausted: None,
+            http: false,
         }
     }
 
@@ -306,6 +397,15 @@ impl Route {
             }),
             chosen: None,
             windowed: true,
+            configured: config.model_backend().agent(),
+            policy: Ok(None),
+            subject: Some(Subject {
+                organization,
+                workspace,
+                user: None,
+            }),
+            exhausted: None,
+            http: false,
         }
     }
 
@@ -315,6 +415,11 @@ impl Route {
             saved: None,
             chosen: None,
             windowed: true,
+            configured: config.model_backend().agent(),
+            policy: Ok(None),
+            subject: None,
+            exhausted: None,
+            http: false,
         }
     }
 
@@ -324,7 +429,175 @@ impl Route {
             saved: None,
             chosen: None,
             windowed: true,
+            configured: None,
+            policy: Ok(None),
+            subject: None,
+            exhausted: None,
+            http: false,
         }
+    }
+
+    /// This route with its spend `user`'s, or its workspace's automation's when none.
+    fn by(self, user: Option<Uuid>) -> Self {
+        Self {
+            subject: self.subject.map(|subject| Subject { user, ..subject }),
+            ..self
+        }
+    }
+
+    /// This route sent under the key derived for whoever its completions are spent for, and
+    /// unusable while a hard budget covering that spend is used up this month. Only completions
+    /// over HTTP to the instance's LiteLLM, under its own key, are attributed and held to a
+    /// budget, and only while spend is enforced. A budget that cannot be read holds nothing, and
+    /// a refused route registers no key. Calling it again changes nothing.
+    pub async fn spent(self, state: &AppState) -> Self {
+        let Some(subject) = self.attributable(state.config()) else {
+            return self;
+        };
+        let standing = Standing::read(state).await;
+        if !standing.enforced {
+            return self;
+        }
+        if let Some(exhausted) = exhausted(state, &subject).await {
+            tracing::info!(
+                workspace = %subject.workspace,
+                user = ?subject.user,
+                scope = ?exhausted.scope,
+                "A used-up hard budget refused a request"
+            );
+            return Self {
+                exhausted: Some(exhausted),
+                ..self
+            };
+        }
+        let endpoint = match self.endpoint {
+            Ok(endpoint) => Ok(attribution::attribute(state, endpoint, &subject, &standing).await),
+            unusable => unusable,
+        };
+        Self {
+            endpoint,
+            exhausted: None,
+            ..self
+        }
+    }
+
+    /// Whose spend this route's completions can be attributed to: none unless they run over
+    /// HTTP to the instance's LiteLLM under its own key, on a workspace's settings, and the
+    /// policy lets them.
+    fn attributable(&self, config: &Config) -> Option<Subject> {
+        let endpoint = self.endpoint.as_ref().ok()?;
+        let over_http = self.http || self.preferred().is_none();
+        (over_http && endpoint.attributable(config) && self.denial().is_none())
+            .then_some(self.subject)
+            .flatten()
+    }
+
+    /// This route under `policy`, in place of any it ran under: unusable while `policy` refuses
+    /// its agent or direct provider.
+    pub fn with_policy(self, policy: Option<Effective>) -> Self {
+        Self {
+            policy: Ok(policy),
+            ..self
+        }
+    }
+
+    fn governed(self, policy: Result<Option<Effective>, Denial>) -> Self {
+        Self { policy, ..self }
+    }
+
+    /// The policy this route runs under, none when no policy is enforced or it could not be
+    /// read.
+    pub fn policy(&self) -> Option<&Effective> {
+        self.policy.as_ref().ok().and_then(Option::as_ref)
+    }
+
+    /// The organization whose settings this route runs on, none on the instance's.
+    pub fn organization(&self) -> Option<Uuid> {
+        self.saved.as_ref().map(|saved| saved.organization)
+    }
+
+    /// Whether the policy lets `model` run on `backend`, one this route resolved: see
+    /// [`policy::admit`]. A route its policy leaves unusable admits nothing.
+    pub async fn admit(&self, backend: &LlmBackend, model: &str) -> Result<(), Denial> {
+        if let Some(denial) = self.denial() {
+            return Err(denial);
+        }
+        let Some(effective) = self.policy() else {
+            return Ok(());
+        };
+        match &self.endpoint {
+            Ok(endpoint) => {
+                policy::admit(effective, endpoint, backend, self.provider(), model).await
+            }
+            Err(_) => effective.model(model),
+        }
+    }
+
+    /// Whether the policy lets a request start on this route with `model`, before a backend
+    /// is resolved: why the route is unusable under it, else whether it admits `model` on the
+    /// agent the route prefers, or over HTTP. No model, or [`stages::AUTO`], leaves the choice
+    /// to the turn.
+    pub async fn precheck(&self, model: Option<&str>) -> Result<(), Denial> {
+        if let Some(denial) = self.denial() {
+            return Err(denial);
+        }
+        let (Some(effective), Some(model)) =
+            (self.policy(), model.filter(|model| !stages::is_auto(model)))
+        else {
+            return Ok(());
+        };
+        effective.model(model)?;
+        match (self.preferred(), &self.endpoint) {
+            (Some(agent), _) => policy::admits(effective, agent),
+            (None, Ok(endpoint)) => {
+                policy::over_http(effective, endpoint, self.provider(), model).await
+            }
+            (None, Err(_)) => Ok(()),
+        }
+    }
+
+    fn denial(&self) -> Option<Denial> {
+        match &self.policy {
+            Err(denial) => Some(*denial),
+            Ok(None) => None,
+            Ok(Some(effective)) => self.refusal(effective),
+        }
+    }
+
+    fn refusal(&self, effective: &Effective) -> Option<Denial> {
+        self.endpoint.as_ref().ok()?;
+        match self.preferred() {
+            Some(agent) => policy::admits(effective, agent).err(),
+            None => self
+                .provider()
+                .and_then(|provider| policy::provider(effective, provider).err()),
+        }
+    }
+
+    /// The provider the route's settings name, none on the instance's.
+    fn provider(&self) -> Option<Provider> {
+        self.settings()
+            .and_then(|settings| Provider::named(&settings.provider))
+    }
+
+    /// [`Self::agent`], whatever the policy says of it.
+    fn preferred(&self) -> Option<AgentKind> {
+        let origin = self.endpoint.as_ref().ok()?.origin();
+        match self.settings() {
+            Some(settings) => settings.agent().or(match origin {
+                Origin::Settings => None,
+                Origin::Instance => self.configured,
+            }),
+            None => self.configured,
+        }
+    }
+
+    fn denied(&self) -> Option<Unusable> {
+        self.endpoint
+            .is_ok()
+            .then(|| self.denial())
+            .flatten()
+            .map(|denial| Unusable::from(Reason::Denied(denial)))
     }
 
     /// The provider the chat chose, when it chose one rather than follow its
@@ -363,20 +636,47 @@ impl Route {
         chat
     }
 
-    /// The endpoint completions go to, or why there is none.
+    /// Who chose the endpoint completions go to, whatever the policy says of them, or why there
+    /// is none.
+    pub fn origin(&self) -> Result<Origin, Unusable> {
+        self.endpoint
+            .as_ref()
+            .map(Endpoint::origin)
+            .map_err(|unusable| *unusable)
+    }
+
+    /// The endpoint completions go to, or why there is none: the policy's denial before a
+    /// used-up budget.
     pub fn endpoint(&self) -> Result<&Endpoint, Unusable> {
-        self.endpoint.as_ref().map_err(|unusable| *unusable)
+        match self.refused() {
+            Some(unusable) => Err(unusable),
+            None => self.endpoint.as_ref().map_err(|unusable| *unusable),
+        }
     }
 
     pub fn into_endpoint(self) -> Result<Endpoint, Unusable> {
-        self.endpoint
+        match self.refused() {
+            Some(unusable) => Err(unusable),
+            None => self.endpoint,
+        }
     }
 
-    /// These settings with their completions sent to the instance's own
-    /// endpoint instead. An unusable route stays unusable.
+    fn refused(&self) -> Option<Unusable> {
+        self.denied().or_else(|| {
+            self.exhausted
+                .map(|exhausted| Unusable::from(Reason::Exhausted(exhausted)))
+        })
+    }
+
+    /// These settings with their completions sent over HTTP to the instance's own endpoint
+    /// instead. An unusable route stays unusable. Their spend is neither attributed nor held to a
+    /// budget until the caller awaits [`Self::spent`] on the route this returns.
     pub fn on_instance(self, config: &Config) -> Self {
         Self {
             endpoint: self.endpoint.map(|_| Endpoint::instance(config)),
+            configured: config.model_backend().agent(),
+            exhausted: None,
+            http: true,
             ..self
         }
     }
@@ -485,6 +785,7 @@ impl Route {
         let endpoint = self.endpoint()?;
         let routing = Routing {
             strict: self.chosen().is_some(),
+            policy: self.policy(),
             ..routing
         };
         match &self.saved {
@@ -503,13 +804,38 @@ impl Route {
     }
 
     /// The models these settings prefer for completions sent to this route's
-    /// endpoint.
+    /// endpoint, choosing only models its policy lets run.
     pub fn preferences(&self, classifier: &str) -> Preferences {
-        match (self.settings(), self.endpoint()) {
+        match (self.settings(), &self.endpoint) {
             (Some(settings), Ok(endpoint)) => {
                 Preferences::for_endpoint(settings, classifier, endpoint)
             }
             _ => Preferences::from_optional_settings(None, classifier),
+        }
+        .under(self.policy())
+    }
+}
+
+/// The broadest used-up hard budget covering `subject`'s spend this month, none when its budgets
+/// cannot be read.
+async fn exhausted(state: &AppState, subject: &Subject) -> Option<Exhausted> {
+    match budgets::exhausted(
+        state.db(),
+        subject.organization,
+        subject.workspace,
+        subject.user,
+        Month::current(),
+    )
+    .await
+    {
+        Ok(scope) => scope.map(|scope| Exhausted { scope }),
+        Err(error) => {
+            tracing::error!(
+                workspace = %subject.workspace,
+                %error,
+                "Could not read the budgets a request is held to, so it is sent without them"
+            );
+            None
         }
     }
 }
@@ -588,6 +914,8 @@ mod tests {
     use tempfile::TempDir;
     use zone_context::embeddings::providers::{PROVIDER_OPENAI, PROVIDER_SELF_HOSTED};
     use zone_core::llm::SignIn;
+    use zone_enterprise::policy::{self, Rules};
+    use zone_enterprise::spend::{BUDGET_EXHAUSTED, Scope};
 
     use super::*;
     use crate::config::{AgentConfig, ModelBackend};
@@ -1510,6 +1838,452 @@ mod tests {
         assert_eq!(
             agent(&instance_on(Some(AgentKind::Claude)), &settings, None),
             None
+        );
+    }
+
+    fn governed(rules: Rules) -> Option<Effective> {
+        Some(Effective::new(rules, Rules::default()))
+    }
+
+    fn routed(config: &Config, settings: EffectiveAiSettings, rules: Rules) -> Route {
+        Route::of(config, Uuid::nil(), Uuid::nil(), settings, None).with_policy(governed(rules))
+    }
+
+    fn denial(route: &Route) -> Option<Denial> {
+        route
+            .endpoint()
+            .err()
+            .and_then(|unusable| unusable.denial())
+    }
+
+    #[test]
+    fn a_route_the_policy_denies_says_so_in_the_policys_words() {
+        let denial = Denial::Agent(policy::Agent::Codex);
+        let unusable = Unusable::from(Reason::Denied(denial));
+
+        assert_eq!(unusable.to_string(), denial.to_string());
+        assert_eq!(
+            Reason::Denied(denial).to_string(),
+            "your organization's policy doesn't allow Codex in this workspace"
+        );
+        assert_eq!(unusable.denial(), Some(denial));
+        assert_eq!(unusable.code(), Some("policy_agent_denied"));
+        assert_eq!(
+            Unusable::from(Reason::Denied(Denial::Unreadable)).code(),
+            Some("policy_unreadable")
+        );
+        for reason in [Reason::Unreadable, Reason::Host, Reason::ChoiceUnreadable] {
+            assert_eq!(Unusable::from(reason).denial(), None);
+            assert_eq!(Unusable::from(reason).code(), None);
+        }
+    }
+
+    #[test]
+    fn a_route_is_unusable_while_the_policy_denies_its_agent() {
+        let config = instance_on(None);
+        let route = routed(
+            &config,
+            settings(PROVIDER_CLAUDE_CODE),
+            Rules {
+                agents: Some(vec![policy::Agent::Codex]),
+                ..Rules::default()
+            },
+        );
+
+        assert_eq!(denial(&route), Some(Denial::Agent(policy::Agent::Claude)));
+        assert!(route.clone().into_endpoint().is_err());
+        assert_eq!(route.agent(&config), None);
+        assert_eq!(route.organization(), Some(Uuid::nil()));
+        assert!(route.policy().is_some());
+
+        let lifted = route.with_policy(None);
+        assert!(lifted.endpoint().is_ok(), "the policy was not re-applied");
+        assert_eq!(lifted.agent(&config), Some(AgentKind::Claude));
+        assert!(lifted.policy().is_none());
+    }
+
+    #[test]
+    fn a_route_on_the_instances_agent_is_judged_by_that_agent() {
+        let config = instance_on(Some(AgentKind::Codex));
+        let route = routed(
+            &config,
+            settings(PROVIDER_SELF_HOSTED),
+            Rules {
+                agents: Some(vec![]),
+                ..Rules::default()
+            },
+        );
+
+        assert_eq!(denial(&route), Some(Denial::Agent(policy::Agent::Codex)));
+    }
+
+    #[test]
+    fn a_route_is_unusable_while_the_policy_denies_its_direct_provider() {
+        let config = instance_on(None);
+        let anthropic_only = Rules {
+            providers: Some(vec![policy::Provider::Anthropic]),
+            ..Rules::default()
+        };
+
+        assert_eq!(
+            denial(&routed(
+                &config,
+                openai_at("https://api.openai.com/v1"),
+                anthropic_only.clone()
+            )),
+            Some(Denial::Provider(policy::Provider::OpenAI))
+        );
+        assert_eq!(
+            denial(&routed(
+                &config,
+                settings(PROVIDER_SELF_HOSTED),
+                anthropic_only
+            )),
+            None,
+            "a LiteLLM's upstream is judged per model"
+        );
+    }
+
+    #[test]
+    fn a_route_already_unusable_keeps_its_own_reason() {
+        let config = instance_on(None);
+        let route = routed(
+            &config,
+            openai_at("https://proxy.example/v1?key=leak"),
+            Rules {
+                providers: Some(vec![]),
+                ..Rules::default()
+            },
+        );
+
+        assert_eq!(
+            route.endpoint().err().map(|unusable| unusable.reason),
+            Some(Reason::Url(UrlError::Query))
+        );
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_leaves_the_route_unusable() {
+        let route = Route::instance(&instance_on(None)).governed(Err(Denial::Unreadable));
+
+        assert_eq!(denial(&route), Some(Denial::Unreadable));
+        assert!(route.policy().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_precheck_judges_the_model_on_the_routes_own_agent() {
+        let config = instance_on(None);
+        let route = routed(
+            &config,
+            settings(PROVIDER_CLAUDE_CODE),
+            Rules {
+                models: Some(vec!["claude-*".into()]),
+                ..Rules::default()
+            },
+        );
+
+        assert_eq!(route.precheck(Some("gpt-5")).await, Err(Denial::Model));
+        assert_eq!(route.precheck(Some("claude-opus-4-1")).await, Ok(()));
+        assert_eq!(route.precheck(Some(AUTO)).await, Ok(()));
+        assert_eq!(route.precheck(None).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_precheck_names_why_the_route_is_denied_before_the_model() {
+        let route = routed(
+            &instance_on(None),
+            settings(PROVIDER_CLAUDE_CODE),
+            Rules {
+                agents: Some(vec![]),
+                models: Some(vec![]),
+                ..Rules::default()
+            },
+        );
+
+        assert_eq!(
+            route.precheck(Some("sonnet")).await,
+            Err(Denial::Agent(policy::Agent::Claude))
+        );
+        assert_eq!(
+            route
+                .admit(
+                    &LlmBackend::cli(AgentKind::Claude, Default::default()),
+                    "sonnet"
+                )
+                .await,
+            Err(Denial::Agent(policy::Agent::Claude))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_without_a_policy_admits_anything() {
+        let route = Route::of(
+            &instance_on(None),
+            Uuid::nil(),
+            Uuid::nil(),
+            settings(PROVIDER_CLAUDE_CODE),
+            None,
+        );
+
+        assert!(route.policy().is_none());
+        assert_eq!(route.precheck(Some("anything")).await, Ok(()));
+        assert_eq!(
+            route
+                .admit(
+                    &LlmBackend::cli(AgentKind::Codex, Default::default()),
+                    "anything"
+                )
+                .await,
+            Ok(())
+        );
+    }
+
+    fn exhausted(scope: Scope) -> Option<Exhausted> {
+        Some(Exhausted { scope })
+    }
+
+    fn reason(route: &Route) -> Option<Reason> {
+        route.endpoint().err().map(|unusable| unusable.reason)
+    }
+
+    #[test]
+    fn a_used_up_budget_says_whose_it_is_and_carries_its_code() {
+        for (scope, said) in [
+            (
+                Scope::Organization,
+                "Your organization's monthly AI budget is used up, so this request wasn't sent. An organization admin can raise it under Settings › Spend; it resets on the 1st (UTC).",
+            ),
+            (
+                Scope::Workspace,
+                "This workspace's monthly AI budget is used up, so this request wasn't sent. An organization admin can raise it under Settings › Spend; it resets on the 1st (UTC).",
+            ),
+            (
+                Scope::User,
+                "Your monthly AI budget is used up, so this request wasn't sent. An organization admin can raise it under Settings › Spend; it resets on the 1st (UTC).",
+            ),
+        ] {
+            let reason = Reason::Exhausted(Exhausted { scope });
+            let unusable = Unusable::from(reason);
+
+            assert_eq!(unusable.to_string(), said);
+            assert_eq!(reason.to_string(), said);
+            assert_eq!(unusable.code(), Some(BUDGET_EXHAUSTED));
+            assert_eq!(
+                unusable.denial(),
+                None,
+                "a used-up budget is not a policy denial"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_denial_is_reported_before_a_used_up_budget() {
+        let config = instance_on(None);
+        let denied = Route {
+            exhausted: exhausted(Scope::Workspace),
+            ..routed(
+                &config,
+                openai_at("https://api.openai.com/v1"),
+                Rules {
+                    providers: Some(vec![policy::Provider::Anthropic]),
+                    ..Rules::default()
+                },
+            )
+        };
+
+        let denial = Reason::Denied(Denial::Provider(policy::Provider::OpenAI));
+        assert_eq!(reason(&denied), Some(denial));
+        assert_eq!(
+            denied
+                .clone()
+                .into_endpoint()
+                .err()
+                .map(|unusable| unusable.reason),
+            Some(denial)
+        );
+
+        let allowed = denied.with_policy(None);
+        let used_up = Reason::Exhausted(Exhausted {
+            scope: Scope::Workspace,
+        });
+        assert_eq!(reason(&allowed), Some(used_up));
+        assert_eq!(allowed.agent(&config), None);
+        assert_eq!(
+            allowed
+                .into_endpoint()
+                .err()
+                .map(|unusable| unusable.reason),
+            Some(used_up)
+        );
+    }
+
+    #[test]
+    fn a_route_moved_onto_the_instance_is_held_to_no_budget_until_it_is_spent_again() {
+        let config = instance_on(None);
+        let organization = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let route = Route {
+            exhausted: exhausted(Scope::Organization),
+            ..Route::new(
+                &config,
+                workspace,
+                organization,
+                settings(PROVIDER_SELF_HOSTED),
+            )
+            .by(Some(Uuid::nil()))
+        };
+        assert!(route.endpoint().is_err());
+
+        let moved = route.on_instance(&config);
+
+        assert!(
+            moved.endpoint().is_ok(),
+            "the budget read for the old endpoint stayed"
+        );
+        assert_eq!(
+            moved.subject,
+            Some(Subject {
+                organization,
+                workspace,
+                user: Some(Uuid::nil()),
+            }),
+            "whose spend it is did not move with it"
+        );
+    }
+
+    #[test]
+    fn only_completions_over_http_to_the_instances_litellm_are_attributable() {
+        let config = instance_on(None);
+        let organization = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let subject = Subject {
+            organization,
+            workspace,
+            user: None,
+        };
+        let on = |settings| Route::new(&config, workspace, organization, settings);
+
+        assert_eq!(
+            on(settings(PROVIDER_SELF_HOSTED)).attributable(&config),
+            Some(subject)
+        );
+        assert_eq!(
+            on(openai_at("https://api.openai.com/v1")).attributable(&config),
+            None,
+            "a direct provider's spend was attributed"
+        );
+        assert_eq!(
+            on(settings(PROVIDER_CLAUDE_CODE)).attributable(&config),
+            None,
+            "a coding agent's spend was attributed"
+        );
+        assert_eq!(Route::instance(&config).attributable(&config), None);
+        assert_eq!(
+            routed(
+                &config,
+                settings(PROVIDER_SELF_HOSTED),
+                Rules {
+                    models: Some(vec![]),
+                    agents: Some(vec![]),
+                    ..Rules::default()
+                },
+            )
+            .attributable(&config),
+            Some(Subject {
+                organization: Uuid::nil(),
+                workspace: Uuid::nil(),
+                user: None,
+            }),
+            "a LiteLLM's models are judged per request, not by the route"
+        );
+        assert_eq!(
+            on(settings(PROVIDER_SELF_HOSTED))
+                .governed(Err(Denial::Unreadable))
+                .attributable(&config),
+            None,
+            "a route the policy refuses was attributed"
+        );
+        assert_eq!(
+            Route::new(
+                &instance_on(Some(AgentKind::Codex)),
+                workspace,
+                organization,
+                settings(PROVIDER_SELF_HOSTED),
+            )
+            .attributable(&config),
+            None,
+            "a route on the instance's own agent was attributed"
+        );
+    }
+
+    #[test]
+    fn an_agent_route_moved_onto_the_instance_is_attributed_and_held_to_its_budget() {
+        let config = instance_on(None);
+        let organization = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let route = Route::new(
+            &config,
+            workspace,
+            organization,
+            settings(PROVIDER_CLAUDE_CODE),
+        );
+        assert_eq!(route.preferred(), Some(AgentKind::Claude));
+        assert_eq!(route.attributable(&config), None);
+
+        let moved = route.on_instance(&config);
+
+        assert_eq!(
+            moved.preferred(),
+            Some(AgentKind::Claude),
+            "the settings still prefer their agent"
+        );
+        assert_eq!(
+            moved.attributable(&config),
+            Some(Subject {
+                organization,
+                workspace,
+                user: None,
+            }),
+            "a repair moved onto the instance's LiteLLM runs over HTTP, so its spend counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_reads_its_workspaces_settings_once_and_is_spent_for_its_member() {
+        let fixture = Fixture::new(PROVIDER_SELF_HOSTED).await;
+        let following = fixture.chat(None).await;
+        let chosen = fixture.chat(choice(Provider::SelfHosted, None)).await;
+        let member = Uuid::new_v4();
+
+        let before = reads::of(fixture.workspace);
+        let turn = Route::for_turn(&fixture.state, &following, member).await;
+        let followed = reads::of(fixture.workspace);
+        let picked = Route::for_turn(&fixture.state, &chosen, member).await;
+        let chose = reads::of(fixture.workspace);
+        let automation = Route::for_chat(&fixture.state, &following).await;
+        fixture.remove().await;
+
+        assert_eq!(
+            followed - before,
+            1,
+            "a turn read its settings more than once"
+        );
+        assert_eq!(
+            chose - followed,
+            1,
+            "a turn on a chosen provider read its settings more than once"
+        );
+        let spender = Some(Subject {
+            organization: fixture.organization,
+            workspace: fixture.workspace,
+            user: Some(member),
+        });
+        assert_eq!(turn.subject, spender);
+        assert_eq!(picked.subject, spender);
+        assert_eq!(
+            automation.subject.map(|subject| subject.user),
+            Some(None),
+            "a chat's own completions are its workspace's automation"
         );
     }
 }

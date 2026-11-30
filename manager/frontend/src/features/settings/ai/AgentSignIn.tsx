@@ -2,6 +2,7 @@ import { Badge, type BadgeProps, Button } from '@zone/ui';
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { AgentRequestError } from '../../../api/AgentRequestError';
 import { agentsApi, type StartRequest } from '../../../api/agents';
+import { denialReason } from '../../enterprise';
 import { formatDate } from '../../projects/utils/formatters';
 import { AccountList } from './AccountList';
 import { ClaudeSteps } from './ClaudeSteps';
@@ -25,6 +26,8 @@ import './AgentSignIn.css';
 export const POLL_INTERVAL = 3000;
 export const POLL_INTERVAL_LIMIT = 30000;
 export const USAGE_POLL_INTERVAL = 60_000;
+
+const SIGN_IN_ELSEWHERE = "Your role can't sign agents in. Ask someone whose role can.";
 
 const ROUTING =
   "New chats start on the account with the most headroom and stay on it until it runs out; the other agent's accounts take over when this one is spent.";
@@ -357,6 +360,7 @@ export function AgentSignIn({
   const error = failure ?? (status ? (quiet ? null : status.error) : loadError);
   const state = signingIn ? 'pending' : (status?.state ?? 'signed_out');
   const badge = states[state === 'pending' && !manage ? 'signed_out' : state];
+  const denial = status?.denial ? denialReason(status.denial, name) : null;
 
   let detail: string | null = null;
   if (manage && returning) {
@@ -376,7 +380,7 @@ export function AgentSignIn({
   } else if (status?.state === 'signed_in') {
     detail = signedInDetail(status, agent, lapsed);
   } else if (status && !manage) {
-    detail = access === 'view' ? 'Ask an organization admin to sign in.' : null;
+    detail = access === 'view' ? SIGN_IN_ELSEWHERE : null;
   } else if (status?.state === 'expired') {
     detail = `Sign in again to keep using ${name}.`;
   } else if (status) {
@@ -392,7 +396,7 @@ export function AgentSignIn({
           variant={another ? 'secondary' : 'default'}
           onClick={() => void start('start')}
           loading={busy === 'start'}
-          disabled={busy !== null}
+          disabled={busy !== null || denial !== null}
         >
           {another ? `Add another ${account} account` : `Sign in with ${account}`}
         </Button>
@@ -415,6 +419,11 @@ export function AgentSignIn({
             <p className="agent-sign-in-detail">{detail}</p>
             {status.state === 'signed_in' && unsaved && (
               <p className="form-hint agent-sign-in-note">{saveLabel} to use this provider.</p>
+            )}
+            {denial !== null && (
+              <p className="agent-sign-in-denial" data-testid="agent-sign-in-denial">
+                {denial}
+              </p>
             )}
           </div>
           {actions}

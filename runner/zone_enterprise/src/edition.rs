@@ -3,7 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::license::License;
-use crate::tier::Tier;
+use crate::plan::Plan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,29 +29,46 @@ impl fmt::Display for Edition {
     }
 }
 
-impl From<Tier> for Edition {
-    fn from(tier: Tier) -> Self {
-        match tier {
-            Tier::Team => Self::Team,
-            Tier::Enterprise => Self::Enterprise,
+impl From<Plan> for Edition {
+    fn from(plan: Plan) -> Self {
+        match plan {
+            Plan::Team => Self::Team,
+            Plan::Enterprise => Self::Enterprise,
         }
     }
 }
 
 impl From<Option<&License>> for Edition {
     fn from(license: Option<&License>) -> Self {
-        license.map_or(Self::Community, |license| license.tier().into())
+        license.map_or(Self::Community, |license| license.plan().into())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use chrono::{DateTime, TimeDelta, Utc};
 
     use super::*;
     use crate::fixtures;
     use crate::payload::Payload;
     use crate::status::Status;
+
+    const EDITIONS: [Edition; 3] = [Edition::Community, Edition::Team, Edition::Enterprise];
+
+    fn license(plan: Option<Plan>) -> License {
+        fixtures::license(&Payload {
+            plan,
+            ..fixtures::payload()
+        })
+    }
+
+    fn moments(license: &License) -> [(DateTime<Utc>, Status); 3] {
+        [
+            (license.issued_at(), Status::Active),
+            (license.expires_at(), Status::Grace),
+            (license.grace_ends_at() + TimeDelta::days(1), Status::Lapsed),
+        ]
+    }
 
     #[test]
     fn no_license_is_community() {
@@ -59,26 +76,25 @@ mod tests {
     }
 
     #[test]
-    fn a_license_gives_its_tier_whatever_its_status() {
-        for (tier, edition) in [
-            (Tier::Team, Edition::Team),
-            (Tier::Enterprise, Edition::Enterprise),
+    fn each_plan_is_its_edition() {
+        assert_eq!(Edition::from(Plan::Team), Edition::Team);
+        assert_eq!(Edition::from(Plan::Enterprise), Edition::Enterprise);
+    }
+
+    #[test]
+    fn a_license_is_its_plan_whatever_its_status() {
+        for (plan, edition) in [
+            (Some(Plan::Team), Edition::Team),
+            (Some(Plan::Enterprise), Edition::Enterprise),
+            (None, Edition::Enterprise),
         ] {
-            let license = fixtures::license(&Payload {
-                tier,
-                ..fixtures::payload()
-            });
-            let moments = [
-                (license.issued_at(), Status::Active),
-                (license.expires_at(), Status::Grace),
-                (license.grace_ends_at() + TimeDelta::days(1), Status::Lapsed),
-            ];
-            for (now, status) in moments {
+            let license = license(plan);
+            for (now, status) in moments(&license) {
                 assert_eq!(license.status(now), status);
                 assert_eq!(
                     Edition::from(Some(&license)),
                     edition,
-                    "{tier:?} while {status:?}"
+                    "{plan:?} while {status:?}"
                 );
             }
         }
@@ -86,7 +102,7 @@ mod tests {
 
     #[test]
     fn serializes_lowercase() {
-        let values: Vec<String> = [Edition::Community, Edition::Team, Edition::Enterprise]
+        let values: Vec<String> = EDITIONS
             .iter()
             .map(|edition| serde_json::to_string(edition).unwrap())
             .collect();
@@ -95,11 +111,29 @@ mod tests {
 
     #[test]
     fn displays_its_wire_value() {
-        for edition in [Edition::Community, Edition::Team, Edition::Enterprise] {
+        for edition in EDITIONS {
             assert_eq!(
                 serde_json::to_value(edition).unwrap(),
                 edition.to_string(),
                 "{edition:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_the_team_edition() {
+        assert_eq!(
+            serde_json::from_str::<Edition>(r#""team""#).unwrap(),
+            Edition::Team
+        );
+    }
+
+    #[test]
+    fn refuses_an_unknown_edition() {
+        for value in [r#""Enterprise""#, r#""Team""#, r#""business""#, r#""""#] {
+            assert!(
+                serde_json::from_str::<Edition>(value).is_err(),
+                "accepted {value}"
             );
         }
     }
