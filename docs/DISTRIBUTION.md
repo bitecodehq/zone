@@ -840,8 +840,9 @@ order, and are the procedure for a redeploy:
    to 2, the [presigner user](#the-presigner-user) and its access key, and the
    OIDC provider with the [publisher role](#the-publisher-role).
 4. **GitHub.**
-   - An environment `distribution` with a required reviewer and a deployment
-     policy that allows only `v*-lts` tags.
+   - An environment `distribution` with a deployment policy that allows only
+     `v*-lts` tags. It has no required reviewer: only admins can push those
+     tags, and a published `X.Y.Z-lts` image is never replaced.
    - Repository variables `ZONE_DISTRIBUTION_BUCKET`, `ZONE_DISTRIBUTION_REGION`
      and `ZONE_DISTRIBUTION_ROLE` (the role's ARN). `ZONE_LTS_RUNNER_AMD64` and
      `ZONE_LTS_RUNNER_ARM64` are optional.

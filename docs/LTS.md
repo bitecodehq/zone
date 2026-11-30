@@ -286,7 +286,7 @@ Pushing the tag starts the **LTS** workflow:
    moves it only to a higher patch. Rerunning a release leaves it in place, and
    a release older than the one it points at is published without moving it,
    with a notice in the job summary. Manifest jobs of one line run one at a
-   time, so two patch releases approved together can't race on the tag.
+   time, so two patch releases tagged together can't race on the tag.
    GitHub keeps only one job waiting per group, so a third release queued
    behind them cancels the waiting one; rerun it once the line is free.
 4. **Bundle** builds the [air-gapped bundle](AIRGAP.md) for the release.
@@ -294,8 +294,8 @@ Pushing the tag starts the **LTS** workflow:
 [DISTRIBUTION.md](DISTRIBUTION.md) covers the registry, its storage and the
 token endpoint behind it.
 
-The image, manifest and bundle jobs run in the `distribution` environment, so
-each waits for a reviewer's approval. The workflow needs these repository
+The image, manifest and bundle jobs run in the `distribution` environment,
+which admits only `v*-lts` tags. The workflow needs these repository
 variables:
 
 | Variable | Meaning |
