@@ -209,7 +209,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
-          chmod +x .github/scripts/package-tauri.sh .github/scripts/package-deb.sh
+          chmod +x .github/scripts/package-tauri.sh .github/scripts/package-linux.sh
           rust_dir="runner/target/${{ matrix.target }}/release"
           strip "$rust_dir/zone" || true
           mkdir -p dist
@@ -224,15 +224,11 @@ jobs:
             cp "$rust_dir/bundle/macos/Zone.app/Contents/MacOS/zone" "dist/zone-${{ matrix.target }}"
           else
             strip "$rust_dir/zone-desktop" || true
-            name="zone-${{ matrix.target }}"
-            mkdir -p "dist/$name/bin" "dist/$name/share/manager"
-            cp "$rust_dir/zone" "$rust_dir/zone-desktop" "dist/$name/bin/"
-            chmod +x "dist/$name/bin/"*
-            cp -R manager/frontend/build/. "dist/$name/share/manager/"
-            tar -C dist -czf "dist/${name}.tar.gz" "$name"
-            cp "$rust_dir/zone" "dist/zone-${{ matrix.target }}"
-            cp "$rust_dir/zone-desktop" "dist/zone-desktop-${{ matrix.target }}"
-            rm -rf "dist/$name"
+            .github/scripts/package-linux.sh \
+              "${{ matrix.target }}" \
+              "$rust_dir" \
+              manager/frontend/build \
+              dist
           fi
       - name: Check the macOS CLI
         if: matrix.kind == 'macos'
