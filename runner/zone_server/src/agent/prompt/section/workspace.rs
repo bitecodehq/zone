@@ -588,8 +588,6 @@ mod tests {
         );
     }
 
-    /// Where no pull request can be ended in — a run Zone publishes itself, or
-    /// a chat with nothing connected — the restraint is what is left.
     /// A pull request this workspace opens is reviewed by a bot or by nobody. The bot is a
     /// workflow like any other: it can be unconfigured, skipped on a fork, or skipped because
     /// it ran out of quota, and a turn that reads green checks as a review ships unreviewed work.
@@ -635,6 +633,8 @@ mod tests {
         }
     }
 
+    /// Where no pull request can be ended in — a run Zone publishes itself, or
+    /// a chat with nothing connected — the restraint is what is left.
     #[test]
     fn a_catalog_with_nowhere_to_open_one_keeps_the_rule_that_waits_to_be_asked() {
         let tools = ChatTools::with_names(ToolProfile::Chat, &catalog(), None);
@@ -670,6 +670,14 @@ mod tests {
             assert!(rendered.contains(PREFERS_ZONE), "{agent}: {rendered}");
             assert!(
                 rendered.contains("with mcp__zone__comment_on_issue, not gh"),
+                "{agent}: {rendered}"
+            );
+            assert!(
+                rendered.contains("read mcp__zone__assess_pull_requests, and when no review bot"),
+                "{agent}: {rendered}"
+            );
+            assert!(
+                rendered.contains("independent agent with mcp__zone__start_task."),
                 "{agent}: {rendered}"
             );
         }

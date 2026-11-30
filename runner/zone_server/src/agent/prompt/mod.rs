@@ -85,7 +85,7 @@ const PLAIN: &[Section] = &[
 /// ships work nothing read.
 pub const CHAT_MAX_CHARS: usize = 30_400;
 /// Bounds the prompt of a planner chat, which adds the interview section and
-/// its two tools to the chat prompt: 32,657 characters, and 30,170 offered to
+/// its two tools to the chat prompt: 32,675 characters, and 30,879 offered to
 /// a coding agent, each carrying the same 257, the same 111 and the same 254.
 pub const PLANNER_MAX_CHARS: usize = 32_800;
 /// Bounds the prompt of a chat that offers no tools: 4,740 characters.
