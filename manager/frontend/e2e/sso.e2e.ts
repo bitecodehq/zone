@@ -5,6 +5,7 @@ import { SsoCode } from '../src/features/auth/SsoCode';
 import { SSO_ATTEMPT_KEY, type SsoAttempt } from '../src/features/auth/ssoAttempt';
 import { atOrigin, SSO_OFFERED, SSO_REQUIRED } from '../src/features/auth/ssoFixtures';
 import type { SsoCallbackRequest, SsoPublicProviders } from '../src/features/auth/types';
+import { LICENSE_PATH } from '../src/features/enterprise/licensePath';
 import {
   COMMUNITY_EMPTY,
   ENTITLED,
@@ -32,7 +33,6 @@ import {
 } from './test-utils';
 
 const SSO_PATH = '/settings/server/sso';
-const LICENSE_PATH = '/settings/server/license';
 const CALLBACK_PATH = '/sso/callback';
 
 const SETTINGS_API = /\/api\/sso$/;
@@ -50,7 +50,7 @@ const STATE = 'zone-state-7d1f';
 const CODE = 'c';
 const INVITATION_PATH = '/invitations?token=sso-invitation-token';
 
-const UPGRADE_NOTICE = 'Single sign-on is part of Zone Team and Enterprise.';
+const UPGRADE_NOTICE = 'Single sign-on is part of Zone Enterprise.';
 const LAPSED_NOTICE = 'Your Zone license has lapsed.';
 const ENFORCED_READ_ONLY =
   'Single sign-on is required. Only server admins can sign in with a password.';
@@ -87,8 +87,11 @@ function providerOf(request: CreateProviderRequest): ProviderResponse {
     id: NEW_PROVIDER_ID,
     protocol: OKTA.protocol,
     display_name: request.display_name,
-    issuer: request.issuer,
-    client_id: request.client_id,
+    issuer: request.issuer ?? '',
+    client_id: request.client_id ?? null,
+    sso_url: null,
+    metadata_url: null,
+    certificate_fingerprints: [],
     allowed_domains: request.allowed_domains ?? [],
     require_verified_email: request.require_verified_email ?? true,
     enabled: request.enabled ?? true,

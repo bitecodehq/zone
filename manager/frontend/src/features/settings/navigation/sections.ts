@@ -1,5 +1,6 @@
 import type { OrgRole, WorkspaceRole } from '../../../types';
-import { allowsOrganization, ORGANIZATION_ADMIN_ROLE } from './access';
+import { Permission } from '../../enterprise/roles/schemas';
+import { grantsOrganization, type OrganizationPermission } from './access';
 
 export const SETTINGS_ROOT = '/settings';
 
@@ -19,17 +20,23 @@ export type SettingsGroup = (typeof SettingsGroup)[keyof typeof SettingsGroup];
 export const SettingsSection = {
   General: 'general',
   Ai: 'ai',
+  AgentPolicy: 'agent-policy',
   Folders: 'folders',
   Sources: 'sources',
   Members: 'members',
+  Roles: 'roles',
+  Scim: 'scim',
   Devices: 'devices',
   Audit: 'audit',
+  AuditExport: 'audit-export',
+  Spend: 'spend',
   GitHub: 'github',
   Mcp: 'mcp',
   Features: 'features',
   Connect: 'connect',
   License: 'license',
   Sso: 'sso',
+  Runners: 'runners',
   Sessions: 'sessions',
 } as const;
 
@@ -38,8 +45,10 @@ export type SettingsSection = (typeof SettingsSection)[keyof typeof SettingsSect
 export interface SettingsAccess {
   organization: boolean;
   organizationRole: OrgRole | undefined;
+  organizationPermissions?: readonly string[] | undefined;
   workspace: boolean;
   workspaceRole: WorkspaceRole | undefined;
+  workspacePermissions?: readonly string[] | undefined;
   installsModels: boolean;
   readsSources: boolean;
   administersServer: boolean;
@@ -61,6 +70,10 @@ export const GROUP_LABELS: Record<SettingsGroup, string> = {
 
 const SOURCES_LABEL = 'Sources';
 
+const AGENT_POLICY_LABEL = 'Agent policy';
+
+const AUDIT_EXPORT_LABEL = 'Audit export';
+
 const LOCATION_SEPARATOR = ' → ';
 
 export const SOURCES_LOCATION = [
@@ -75,10 +88,16 @@ const inWorkspace = (access: SettingsAccess): boolean => access.workspace;
 
 const inOrganization = (access: SettingsAccess): boolean => access.organization;
 
-export const administersOrganization = (
-  access: Pick<SettingsAccess, 'organization' | 'organizationRole'>
-): boolean =>
-  access.organization && allowsOrganization(access.organizationRole, ORGANIZATION_ADMIN_ROLE);
+type OrganizationAccess = Pick<
+  SettingsAccess,
+  'organization' | 'organizationRole' | 'organizationPermissions'
+>;
+
+const grantedInOrganization =
+  (name: OrganizationPermission) =>
+  (access: OrganizationAccess): boolean =>
+    access.organization &&
+    grantsOrganization(access.organizationPermissions, access.organizationRole, name);
 
 const installsModels = (access: SettingsAccess): boolean => access.installsModels;
 
@@ -100,6 +119,12 @@ export const SECTIONS: readonly SectionDefinition[] = [
     group: SettingsGroup.Workspace,
     section: SettingsSection.Ai,
     label: 'AI',
+    visible: inWorkspace,
+  },
+  {
+    group: SettingsGroup.Workspace,
+    section: SettingsSection.AgentPolicy,
+    label: AGENT_POLICY_LABEL,
     visible: inWorkspace,
   },
   {
@@ -130,7 +155,13 @@ export const SECTIONS: readonly SectionDefinition[] = [
     group: SettingsGroup.Organization,
     section: SettingsSection.Ai,
     label: 'AI defaults',
-    visible: administersOrganization,
+    visible: grantedInOrganization(Permission.AiSettingsRead),
+  },
+  {
+    group: SettingsGroup.Organization,
+    section: SettingsSection.AgentPolicy,
+    label: AGENT_POLICY_LABEL,
+    visible: inOrganization,
   },
   {
     group: SettingsGroup.Organization,
@@ -140,15 +171,39 @@ export const SECTIONS: readonly SectionDefinition[] = [
   },
   {
     group: SettingsGroup.Organization,
+    section: SettingsSection.Roles,
+    label: 'Roles',
+    visible: grantedInOrganization(Permission.RolesUpdate),
+  },
+  {
+    group: SettingsGroup.Organization,
+    section: SettingsSection.Scim,
+    label: 'SCIM provisioning',
+    visible: grantedInOrganization(Permission.ScimUpdate),
+  },
+  {
+    group: SettingsGroup.Organization,
     section: SettingsSection.Devices,
     label: 'Devices',
-    visible: administersOrganization,
+    visible: grantedInOrganization(Permission.DevicesRead),
   },
   {
     group: SettingsGroup.Organization,
     section: SettingsSection.Audit,
     label: 'Audit log',
-    visible: administersOrganization,
+    visible: grantedInOrganization(Permission.AuditLogsRead),
+  },
+  {
+    group: SettingsGroup.Organization,
+    section: SettingsSection.AuditExport,
+    label: AUDIT_EXPORT_LABEL,
+    visible: grantedInOrganization(Permission.AuditUpdate),
+  },
+  {
+    group: SettingsGroup.Organization,
+    section: SettingsSection.Spend,
+    label: 'Spend',
+    visible: grantedInOrganization(Permission.SpendRead),
   },
   {
     group: SettingsGroup.Organization,
@@ -184,6 +239,18 @@ export const SECTIONS: readonly SectionDefinition[] = [
     group: SettingsGroup.Server,
     section: SettingsSection.Sso,
     label: 'Single sign-on',
+    visible: administersServer,
+  },
+  {
+    group: SettingsGroup.Server,
+    section: SettingsSection.Runners,
+    label: 'Runners',
+    visible: administersServer,
+  },
+  {
+    group: SettingsGroup.Server,
+    section: SettingsSection.AuditExport,
+    label: AUDIT_EXPORT_LABEL,
     visible: administersServer,
   },
   {

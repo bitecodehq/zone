@@ -45,7 +45,9 @@ services:
       - "80:80"
       - "443:443"
     networks:
-      - edge
+      edge:
+        # The manager trusts X-Forwarded-For from this address alone.
+        ipv4_address: 172.31.0.250
     labels:
       - traefik.enable=true
       - traefik.docker.network=zone_edge
@@ -346,6 +348,9 @@ services:
       # Origins a phone types into the Zone app. Docker cannot see the host
       # LAN address, so set this to http://<lan-ip> (comma-separated).
       - ZONE_CONNECT_URL=${ZONE_CONNECT_URL:-}
+      # Peers whose X-Forwarded-For names the client: Traefik's pinned address
+      # alone, not zone_edge, whose gateway every published port arrives through.
+      - ZONE_TRUSTED_PROXIES=${ZONE_TRUSTED_PROXIES-172.31.0.250}
       - ZONE_AUTO_ENABLED=${ZONE_AUTO_ENABLED:-true}
       - ZONE_AUTO_TICK_SECS=${ZONE_AUTO_TICK_SECS:-15}
       - ZONE_AUTO_PARALLEL_TASKS=${ZONE_AUTO_PARALLEL_TASKS:-3}
@@ -374,6 +379,8 @@ services:
       - ZONE_TASK_EVALUATION_CATEGORIES=${ZONE_TASK_EVALUATION_CATEGORIES:-}
       - ZONE_TASK_EVALUATION_TOOL_TIMEOUT_SECONDS=${ZONE_TASK_EVALUATION_TOOL_TIMEOUT_SECONDS:-}
       - ZONE_TASK_EVALUATION_BUDGET_SECONDS=${ZONE_TASK_EVALUATION_BUDGET_SECONDS:-}
+      - ZONE_LICENSE_RENEWAL=${ZONE_LICENSE_RENEWAL:-}
+      - ZONE_LICENSE_RENEWAL_URL=${ZONE_LICENSE_RENEWAL_URL:-}
       - ZONE_REPORT_ENABLED=${ZONE_REPORT_ENABLED:-}
       - ZONE_REPORT_CADENCE=${ZONE_REPORT_CADENCE:-}
       - ZONE_REPORT_HOUR=${ZONE_REPORT_HOUR:-}
@@ -470,6 +477,9 @@ services:
       - MONITORING_GRAFANA_ADMIN_USER=${MONITORING_GRAFANA_ADMIN_USER:-admin}
       - MONITORING_GRAFANA_ADMIN_PASSWORD=${MONITORING_GRAFANA_ADMIN_PASSWORD:-}
     volumes:
+      - manager_tmp:/tmp
+      - manager_home:/home/zone
+      - manager_workspace:/app/workspace
       - manager_repos:/tmp/repos
       - manager_artifacts:/app/artifacts
       - manager_embed_cache:/app/embed-cache
@@ -820,6 +830,8 @@ networks:
       com.docker.network.bridge.name: zone_dmz
     ipam:
       config:
+        # .250 traefik, .251 the dev console. Docker hands out dynamic
+        # addresses from the bottom, so pins stay at the top.
         - subnet: 172.31.0.0/24
 
   internal:
@@ -830,7 +842,8 @@ networks:
       com.docker.network.bridge.name: zone_internal
     ipam:
       config:
-        # .20 postgres, .21 valkey, .22 prometheus — see extra_hosts in docker-compose.vpn.yml
+        # .20 postgres, .21 valkey, .22 prometheus — see extra_hosts in docker-compose.vpn.yml.
+        # .251 the dev console.
         - subnet: 172.30.0.0/24
 
 volumes:
@@ -846,6 +859,12 @@ volumes:
     name: zone_comfyui_models
   comfyui_output:
     name: zone_comfyui_output
+  manager_tmp:
+    name: zone_manager_tmp
+  manager_home:
+    name: zone_manager_home
+  manager_workspace:
+    name: zone_manager_workspace
   manager_repos:
     name: zone_manager_repos
   manager_artifacts:

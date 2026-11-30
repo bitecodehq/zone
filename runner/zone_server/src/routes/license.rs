@@ -8,14 +8,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zone_enterprise::{Edition, License, Seats, Status, Tier, status};
+use zone_enterprise::{Edition, License, Members, Plan, Seats, Status, status};
 
 use super::common::{AuditEvent, ErrorResponse, audit};
 use crate::auth::ServerAdmin;
 use crate::db::DbResult;
 use crate::db::audit::{actions, resources};
+use crate::db::license_renewal::{self, LicenseRenewal};
 use crate::error::ServerError;
-use crate::services::license::{SetError, Stored};
+use crate::services::license::renewal::{Mode, Outcome};
+use crate::services::license::{SetError, Stored, summary};
 use crate::state::AppState;
 
 const STORE_FAILED: &str = "Could not store the license";
@@ -27,18 +29,27 @@ pub struct LicenseResponse {
     pub status: Status,
     pub license: Option<LicenseDetails>,
     pub seats: SeatsResponse,
+    pub members: MembersResponse,
     pub unverified: Option<UnverifiedResponse>,
+    pub renewal: Option<RenewalResponse>,
 }
 
 impl LicenseResponse {
-    pub fn new(stored: &Stored, seats: SeatsResponse, now: DateTime<Utc>) -> Self {
+    pub fn new(
+        stored: &Stored,
+        seats: SeatsResponse,
+        renewal: Option<RenewalResponse>,
+        now: DateTime<Utc>,
+    ) -> Self {
         let license = stored.license();
         Self {
             edition: Edition::from(license),
             status: status(license, now),
             license: license.map(LicenseDetails::from),
+            members: MembersResponse::new(seats.used, Members::cap(license, now)),
             seats,
             unverified: stored.refusal().map(UnverifiedResponse::from),
+            renewal: license.and(renewal),
         }
     }
 }
@@ -46,8 +57,8 @@ impl LicenseResponse {
 #[derive(Debug, Serialize)]
 pub struct LicenseDetails {
     pub id: Uuid,
+    pub plan: Plan,
     pub customer: String,
-    pub tier: Tier,
     pub seats: u32,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -59,8 +70,8 @@ impl From<&License> for LicenseDetails {
     fn from(license: &License) -> Self {
         Self {
             id: license.id(),
+            plan: license.plan(),
             customer: license.customer().to_owned(),
-            tier: license.tier(),
             seats: license.seats(),
             issued_at: license.issued_at(),
             expires_at: license.expires_at(),
@@ -98,6 +109,23 @@ impl From<Seats> for SeatsResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct MembersResponse {
+    pub active: Option<u32>,
+    pub cap: Option<u32>,
+    pub over: bool,
+}
+
+impl MembersResponse {
+    fn new(active: Option<u32>, cap: Option<u32>) -> Self {
+        Self {
+            active,
+            cap,
+            over: active.is_some_and(|active| Members { active, cap }.over()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct UnverifiedResponse {
     pub code: &'static str,
 }
@@ -108,28 +136,47 @@ impl From<&zone_enterprise::Error> for UnverifiedResponse {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct RenewalResponse {
+    pub mode: Mode,
+    pub attempted_at: Option<DateTime<Utc>>,
+    pub outcome: Option<Outcome>,
+}
+
+impl RenewalResponse {
+    pub fn new(license: &License, running: bool, attempt: Option<LicenseRenewal>) -> Self {
+        let mode = Mode::of(license, running);
+        let Some(attempt) = attempt else {
+            return Self {
+                mode,
+                attempted_at: None,
+                outcome: None,
+            };
+        };
+        let outcome = Outcome::parse(&attempt.outcome);
+        if outcome.is_none() {
+            tracing::warn!(
+                outcome = %attempt.outcome,
+                "Unknown renewal outcome stored; reporting it as unknown"
+            );
+        }
+        Self {
+            mode,
+            attempted_at: Some(attempt.attempted_at),
+            outcome,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SetLicenseRequest {
     pub key: String,
 }
 
-/// What the audit log keeps of a license. Never the key itself: whoever can
-/// read the audit log could otherwise lift it onto another server.
-fn recorded(license: &License) -> Value {
-    json!({
-        "id": license.id(),
-        "customer": license.customer(),
-        "tier": license.tier(),
-        "seats": license.seats(),
-        "expires_at": license.expires_at(),
-        "key_id": license.key_id(),
-    })
-}
-
 fn former(stored: &Stored) -> Option<Value> {
     match stored {
         Stored::Empty => None,
-        Stored::Verified(license) => Some(recorded(license)),
+        Stored::Verified(license) => Some(summary(license)),
         Stored::Unverified(_) => Some(json!({ VERIFIED: false })),
     }
 }
@@ -165,17 +212,40 @@ fn counted(seats: DbResult<Seats>, license: Option<&License>) -> SeatsResponse {
     }
 }
 
-fn answer(stored: &Stored, seats: DbResult<Seats>, now: DateTime<Utc>) -> LicenseResponse {
-    LicenseResponse::new(stored, counted(seats, stored.license()), now)
+fn attempted(renewal: DbResult<Option<LicenseRenewal>>) -> Option<LicenseRenewal> {
+    renewal.unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not read the license renewal status; reporting no attempt");
+        None
+    })
+}
+
+fn answer(
+    stored: &Stored,
+    seats: DbResult<Seats>,
+    renewal: Option<RenewalResponse>,
+    now: DateTime<Utc>,
+) -> LicenseResponse {
+    LicenseResponse::new(stored, counted(seats, stored.license()), renewal, now)
+}
+
+async fn renewal(state: &AppState, license: Option<&License>) -> Option<RenewalResponse> {
+    let license = license?;
+    let attempt = attempted(license_renewal::get(state.db()).await);
+    Some(RenewalResponse::new(
+        license,
+        state.renewal().is_some(),
+        attempt,
+    ))
 }
 
 async fn respond(state: &AppState, stored: Stored) -> Json<LicenseResponse> {
     let now = Utc::now();
-    let seats = state
-        .licenses()
-        .seats(state.db(), stored.license(), now)
-        .await;
-    Json(answer(&stored, seats, now))
+    let license = stored.license();
+    let (seats, renewal) = tokio::join!(
+        state.licenses().seats(state.db(), license, now),
+        renewal(state, license),
+    );
+    Json(answer(&stored, seats, renewal, now))
 }
 
 pub async fn get(
@@ -214,7 +284,7 @@ pub async fn set(
             resource_type: resources::LICENSE,
             resource_id: Some(change.current.id()),
             old_values: former(&change.previous),
-            new_values: Some(recorded(&change.current)),
+            new_values: Some(summary(&change.current)),
         },
     )
     .await;
@@ -253,17 +323,36 @@ mod tests {
     use axum::body::to_bytes;
     use chrono::TimeDelta;
     use zone_enterprise::{
-        GRACE_DAYS, Keyring, MALFORMED, Payload, SigningKey, TrustedKey, UNKNOWN_KEY, sign,
+        COMMUNITY_MEMBERS, GRACE_DAYS, Keyring, MALFORMED, Payload, SigningKey, TrustedKey,
+        UNKNOWN_KEY, sign,
     };
 
     use super::*;
     use crate::services::license::LAPSED;
+    use crate::state::{test_config, unreachable_pool};
 
     const KEY_ID: &str = "test-1";
     const SEED: [u8; 32] = [0x11; 32];
     const SEATS: u32 = 3;
+    const SUBSCRIPTION: &str = "4f6c1a2e-8b3d-4c5e-9f70-1a2b3c4d5e6f";
 
-    fn license(tier: Tier) -> License {
+    fn license() -> License {
+        issued(None, None)
+    }
+
+    fn subscribed() -> License {
+        issued(Some(SUBSCRIPTION), None)
+    }
+
+    fn team() -> License {
+        issued(None, Some(Plan::Team))
+    }
+
+    fn lapsed(license: &License) -> DateTime<Utc> {
+        license.grace_ends_at() + TimeDelta::days(1)
+    }
+
+    fn issued(subscription: Option<&str>, plan: Option<Plan>) -> License {
         let signing = SigningKey::from_bytes(&SEED);
         let keyring =
             Keyring::new([TrustedKey::new(KEY_ID, signing.verifying_key().to_bytes()).unwrap()])
@@ -273,11 +362,12 @@ mod tests {
             &Payload {
                 id: Uuid::new_v4(),
                 customer: "Acme Ltd".into(),
-                tier,
                 seats: SEATS,
                 issued_at: "2026-11-01T00:00:00Z".parse().unwrap(),
                 expires_at,
                 key_id: KEY_ID.into(),
+                subscription: subscription.map(str::to_owned),
+                plan,
             },
             &signing,
         );
@@ -286,6 +376,17 @@ mod tests {
 
     fn seats(used: u32, licensed: Option<u32>) -> Seats {
         Seats { used, licensed }
+    }
+
+    fn attempt(outcome: &str) -> LicenseRenewal {
+        LicenseRenewal {
+            attempted_at: "2027-10-20T03:00:00Z".parse().unwrap(),
+            outcome: outcome.into(),
+        }
+    }
+
+    fn unattempted(license: &License) -> Option<RenewalResponse> {
+        Some(RenewalResponse::new(license, true, None))
     }
 
     fn serialized(response: &LicenseResponse) -> Value {
@@ -298,7 +399,8 @@ mod tests {
 
     #[test]
     fn community_sends_null_license_and_licensed_seats_rather_than_omitting_them() {
-        let response = LicenseResponse::new(&Stored::Empty, seats(4, None).into(), Utc::now());
+        let response =
+            LicenseResponse::new(&Stored::Empty, seats(4, None).into(), None, Utc::now());
 
         assert_eq!(
             serialized(&response),
@@ -307,17 +409,53 @@ mod tests {
                 "status": "community",
                 "license": null,
                 "seats": { "used": 4, "licensed": null, "over": false },
+                "members": { "active": 4, "cap": COMMUNITY_MEMBERS, "over": true },
                 "unverified": null,
+                "renewal": null,
             })
         );
     }
 
     #[test]
-    fn a_license_is_sent_with_every_detail_and_its_grace_end() {
-        let license = license(Tier::Team);
+    fn a_legacy_license_is_sent_as_enterprise_with_every_detail_and_its_grace_end() {
+        let license = license();
         let response = LicenseResponse::new(
             &Stored::Verified(license.clone()),
             seats(2, Some(SEATS)).into(),
+            unattempted(&license),
+            license.issued_at(),
+        );
+
+        assert_eq!(
+            serialized(&response),
+            json!({
+                "edition": "enterprise",
+                "status": "active",
+                "license": {
+                    "id": license.id(),
+                    "plan": "enterprise",
+                    "customer": "Acme Ltd",
+                    "seats": SEATS,
+                    "issued_at": "2026-11-01T00:00:00Z",
+                    "expires_at": "2027-11-01T00:00:00Z",
+                    "grace_ends_at": "2027-12-01T00:00:00Z",
+                    "key_id": KEY_ID,
+                },
+                "seats": { "used": 2, "licensed": SEATS, "over": false },
+                "members": { "active": 2, "cap": null, "over": false },
+                "unverified": null,
+                "renewal": { "mode": "manual", "attempted_at": null, "outcome": null },
+            })
+        );
+    }
+
+    #[test]
+    fn a_team_license_is_sent_as_the_team_edition_without_a_member_cap() {
+        let license = team();
+        let response = LicenseResponse::new(
+            &Stored::Verified(license.clone()),
+            seats(COMMUNITY_MEMBERS + 2, Some(SEATS)).into(),
+            unattempted(&license),
             license.issued_at(),
         );
 
@@ -328,23 +466,85 @@ mod tests {
                 "status": "active",
                 "license": {
                     "id": license.id(),
+                    "plan": "team",
                     "customer": "Acme Ltd",
-                    "tier": "team",
                     "seats": SEATS,
                     "issued_at": "2026-11-01T00:00:00Z",
                     "expires_at": "2027-11-01T00:00:00Z",
                     "grace_ends_at": "2027-12-01T00:00:00Z",
                     "key_id": KEY_ID,
                 },
-                "seats": { "used": 2, "licensed": SEATS, "over": false },
+                "seats": { "used": COMMUNITY_MEMBERS + 2, "licensed": SEATS, "over": true },
+                "members": { "active": COMMUNITY_MEMBERS + 2, "cap": null, "over": false },
                 "unverified": null,
+                "renewal": { "mode": "manual", "attempted_at": null, "outcome": null },
             })
         );
     }
 
     #[test]
-    fn the_edition_stays_the_tier_through_grace_and_lapse() {
-        let license = license(Tier::Enterprise);
+    fn a_license_has_no_member_cap_until_it_lapses() {
+        for license in [license(), team()] {
+            let moments = [
+                (license.issued_at(), None),
+                (license.expires_at(), None),
+                (lapsed(&license), Some(COMMUNITY_MEMBERS)),
+            ];
+            for (now, cap) in moments {
+                let response = LicenseResponse::new(
+                    &Stored::Verified(license.clone()),
+                    seats(COMMUNITY_MEMBERS, Some(SEATS)).into(),
+                    unattempted(&license),
+                    now,
+                );
+
+                assert_eq!(
+                    serde_json::to_value(&response.members).unwrap(),
+                    json!({ "active": COMMUNITY_MEMBERS, "cap": cap, "over": false }),
+                    "{:?} at {now}",
+                    license.plan()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lapsed_team_license_stays_the_team_edition_with_the_community_cap() {
+        let license = team();
+        let response = LicenseResponse::new(
+            &Stored::Verified(license.clone()),
+            seats(COMMUNITY_MEMBERS + 1, Some(SEATS)).into(),
+            unattempted(&license),
+            lapsed(&license),
+        );
+
+        let body = serialized(&response);
+        assert_eq!(body["edition"], "team", "{body}");
+        assert_eq!(body["status"], "lapsed", "{body}");
+        assert_eq!(body["license"]["plan"], "team", "{body}");
+        assert_eq!(
+            body["members"],
+            json!({ "active": COMMUNITY_MEMBERS + 1, "cap": COMMUNITY_MEMBERS, "over": true })
+        );
+    }
+
+    #[test]
+    fn members_at_the_cap_are_not_over_it() {
+        let cases = [
+            (COMMUNITY_MEMBERS - 1, false),
+            (COMMUNITY_MEMBERS, false),
+            (COMMUNITY_MEMBERS + 1, true),
+        ];
+        for (active, over) in cases {
+            let response =
+                LicenseResponse::new(&Stored::Empty, seats(active, None).into(), None, Utc::now());
+            assert_eq!(response.members.over, over, "{active} active");
+        }
+    }
+
+    #[test]
+    fn the_edition_stays_enterprise_through_grace_and_lapse() {
+        let license = license();
         let moments = [
             (license.expires_at(), Status::Grace),
             (
@@ -356,6 +556,7 @@ mod tests {
             let response = LicenseResponse::new(
                 &Stored::Verified(license.clone()),
                 seats(1, Some(SEATS)).into(),
+                unattempted(&license),
                 now,
             );
             assert_eq!(response.status, expected);
@@ -370,6 +571,7 @@ mod tests {
                 id: "2031-4".into(),
             }),
             seats(4, None).into(),
+            None,
             Utc::now(),
         );
 
@@ -380,7 +582,9 @@ mod tests {
                 "status": "community",
                 "license": null,
                 "seats": { "used": 4, "licensed": null, "over": false },
+                "members": { "active": 4, "cap": COMMUNITY_MEMBERS, "over": true },
                 "unverified": { "code": UNKNOWN_KEY },
+                "renewal": null,
             })
         );
     }
@@ -393,33 +597,13 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_record_keeps_the_license_but_never_its_key() {
-        let license = license(Tier::Team);
-
-        let record = recorded(&license);
-
-        assert_eq!(
-            record,
-            json!({
-                "id": license.id(),
-                "customer": "Acme Ltd",
-                "tier": "team",
-                "seats": SEATS,
-                "expires_at": "2027-11-01T00:00:00Z",
-                "key_id": KEY_ID,
-            })
-        );
-        assert!(!record.to_string().contains(license.text()));
-    }
-
-    #[test]
     fn the_audit_keeps_what_a_change_replaced() {
-        let license = license(Tier::Team);
+        let license = license();
 
         assert_eq!(former(&Stored::Empty), None);
         assert_eq!(
             former(&Stored::Verified(license.clone())),
-            Some(recorded(&license))
+            Some(summary(&license))
         );
         assert_eq!(
             former(&Stored::Unverified(zone_enterprise::Error::Signature)),
@@ -429,7 +613,7 @@ mod tests {
 
     #[test]
     fn seats_that_could_not_be_counted_are_reported_as_unknown_and_never_over() {
-        let license = license(Tier::Team);
+        let license = license();
         let cases = [
             (
                 counted(Err(sqlx::Error::PoolClosed), Some(&license)),
@@ -455,10 +639,15 @@ mod tests {
 
     #[test]
     fn a_loaded_license_is_answered_in_full_when_its_seats_cannot_be_counted() {
-        let license = license(Tier::Enterprise);
+        let license = license();
         let stored = Stored::Verified(license.clone());
 
-        let response = answer(&stored, Err(sqlx::Error::PoolClosed), license.issued_at());
+        let response = answer(
+            &stored,
+            Err(sqlx::Error::PoolClosed),
+            unattempted(&license),
+            license.issued_at(),
+        );
 
         let body = serialized(&response);
         assert_eq!(body["edition"], "enterprise", "{body}");
@@ -468,13 +657,58 @@ mod tests {
             body["seats"],
             json!({ "used": null, "licensed": SEATS, "over": false })
         );
+        assert_eq!(
+            body["members"],
+            json!({ "active": null, "cap": null, "over": false })
+        );
+    }
+
+    #[test]
+    fn members_that_could_not_be_counted_are_reported_as_unknown_and_never_over() {
+        let license = license();
+        let cases = [
+            (Stored::Empty, Utc::now(), json!(COMMUNITY_MEMBERS)),
+            (
+                Stored::Unverified(zone_enterprise::Error::Signature),
+                Utc::now(),
+                json!(COMMUNITY_MEMBERS),
+            ),
+            (
+                Stored::Verified(license.clone()),
+                license.issued_at(),
+                Value::Null,
+            ),
+            (
+                Stored::Verified(license.clone()),
+                lapsed(&license),
+                json!(COMMUNITY_MEMBERS),
+            ),
+        ];
+        for (stored, now, cap) in cases {
+            let body = serialized(&answer(&stored, Err(sqlx::Error::PoolClosed), None, now));
+
+            assert_eq!(
+                body["members"],
+                json!({ "active": null, "cap": cap, "over": false }),
+                "{stored:?}"
+            );
+            assert!(
+                body["members"].get("active").is_some(),
+                "members.active is omitted: {body}"
+            );
+        }
     }
 
     #[test]
     fn a_stored_key_that_no_longer_verifies_keeps_its_refusal_when_seats_cannot_be_counted() {
         let stored = Stored::Unverified(zone_enterprise::Error::Signature);
 
-        let body = serialized(&answer(&stored, Err(sqlx::Error::PoolClosed), Utc::now()));
+        let body = serialized(&answer(
+            &stored,
+            Err(sqlx::Error::PoolClosed),
+            None,
+            Utc::now(),
+        ));
 
         assert_eq!(
             body["unverified"],
@@ -488,18 +722,144 @@ mod tests {
 
     #[test]
     fn counted_seats_are_answered_as_counted() {
-        let license = license(Tier::Team);
+        let license = license();
         let stored = Stored::Verified(license.clone());
 
         let body = serialized(&answer(
             &stored,
             Ok(seats(SEATS + 1, Some(SEATS))),
+            unattempted(&license),
             license.issued_at(),
         ));
 
         assert_eq!(
             body["seats"],
             json!({ "used": SEATS + 1, "licensed": SEATS, "over": true })
+        );
+        assert_eq!(
+            body["members"],
+            json!({ "active": SEATS + 1, "cap": null, "over": false })
+        );
+    }
+
+    #[test]
+    fn each_renewal_mode_is_sent_by_its_wire_name() {
+        let cases = [
+            (subscribed(), true, "automatic"),
+            (subscribed(), false, "disabled"),
+            (license(), true, "manual"),
+            (license(), false, "manual"),
+        ];
+        for (license, enabled, mode) in cases {
+            assert_eq!(
+                serde_json::to_value(RenewalResponse::new(&license, enabled, None)).unwrap(),
+                json!({ "mode": mode, "attempted_at": null, "outcome": null }),
+                "enabled: {enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_attempt_is_sent_with_its_time_and_outcome() {
+        for outcome in Outcome::ALL {
+            let renewal =
+                RenewalResponse::new(&subscribed(), true, Some(attempt(outcome.as_str())));
+
+            assert_eq!(
+                serde_json::to_value(renewal).unwrap(),
+                json!({
+                    "mode": "automatic",
+                    "attempted_at": "2027-10-20T03:00:00Z",
+                    "outcome": outcome.as_str(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_stored_outcome_is_sent_as_null_and_keeps_its_time() {
+        let renewal = RenewalResponse::new(&subscribed(), true, Some(attempt("expired")));
+
+        assert_eq!(
+            serde_json::to_value(renewal).unwrap(),
+            json!({
+                "mode": "automatic",
+                "attempted_at": "2027-10-20T03:00:00Z",
+                "outcome": null,
+            })
+        );
+    }
+
+    #[test]
+    fn a_renewal_status_that_cannot_be_read_is_reported_as_never_attempted() {
+        assert_eq!(attempted(Err(sqlx::Error::PoolClosed)), None);
+        assert_eq!(attempted(Ok(None)), None);
+        assert_eq!(
+            attempted(Ok(Some(attempt("current")))),
+            Some(attempt("current"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_renewal_mode_follows_whether_the_sweep_can_run() {
+        let license = subscribed();
+        let running = AppState::new(test_config(), unreachable_pool(), None);
+        let stopped = AppState::new(test_config(), unreachable_pool(), None);
+        stopped.without_renewal();
+
+        for (state, mode) in [(running, Mode::Automatic), (stopped, Mode::Disabled)] {
+            state.disable_mcp();
+            let renewal = renewal(&state, Some(&license))
+                .await
+                .expect("a verified license is answered with its renewal");
+
+            assert_eq!(renewal.mode, mode);
+            assert_eq!(renewal.attempted_at, None);
+            assert_eq!(renewal.outcome, None);
+        }
+    }
+
+    #[test]
+    fn renewal_is_null_unless_a_license_is_verified() {
+        let license = subscribed();
+        let unverified = Stored::Unverified(zone_enterprise::Error::Signature);
+        for stored in [Stored::Empty, unverified] {
+            let response = LicenseResponse::new(
+                &stored,
+                seats(1, None).into(),
+                unattempted(&license),
+                Utc::now(),
+            );
+
+            let body = serialized(&response);
+            assert_eq!(body["renewal"], Value::Null, "{body}");
+            assert!(body.get("renewal").is_some(), "renewal is omitted: {body}");
+        }
+    }
+
+    #[test]
+    fn a_verified_license_is_answered_with_its_renewal() {
+        let license = subscribed();
+        let stored = Stored::Verified(license.clone());
+
+        let body = serialized(&answer(
+            &stored,
+            Ok(seats(1, Some(SEATS))),
+            Some(RenewalResponse::new(
+                &license,
+                true,
+                Some(attempt("unreachable")),
+            )),
+            license.issued_at(),
+        ));
+
+        assert_eq!(
+            body["renewal"],
+            json!({
+                "mode": "automatic",
+                "attempted_at": "2027-10-20T03:00:00Z",
+                "outcome": "unreachable",
+            })
         );
     }
 

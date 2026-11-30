@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{SubsecRound, TimeDelta, Utc};
+use metrics::Gauge;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use zone_enterprise::{GRACE_DAYS, Keyring, Payload, SigningKey, Tier, TrustedKey, sign};
+use zone_enterprise::{GRACE_DAYS, Keyring, Payload, Plan, SigningKey, TrustedKey, sign};
+use zone_server::cluster::Bus;
+use zone_server::config::Config;
 use zone_server::db::{licenses, migrations};
 use zone_server::services::mail::AccountMail;
 use zone_server::state::AppState;
@@ -32,6 +35,7 @@ pub struct Account {
     pub id: Uuid,
     pub email: String,
     pub token: String,
+    pub refresh: String,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -52,23 +56,51 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new(prefix: &'static str) -> Self {
+        Self::configured(prefix, test_config()).await
+    }
+
+    pub async fn configured(prefix: &'static str, config: Config) -> Self {
+        Self::assembled(prefix, config, None).await
+    }
+
+    /// As [`Fixture::configured`], with the server on a bus to the Valkey at `url`.
+    pub async fn clustered(prefix: &'static str, config: Config, url: &str) -> Self {
+        Self::assembled(prefix, config, Some(url)).await
+    }
+
+    async fn assembled(prefix: &'static str, config: Config, url: Option<&str>) -> Self {
         let database = Database::new(prefix).await;
         migrations::run(&database.pool).await.unwrap();
         let mail = Arc::new(Recording::default());
-        let state = AppState::new_with_mail(
-            test_config(),
-            database.pool.clone(),
-            None,
-            Some(Arc::new(AccountMail::new(mail.clone()))),
-        );
-        state.disable_mcp();
-        state.install_keyring(keyring());
+        let state = server(config, database.pool.clone(), &mail);
+        let state = match url {
+            Some(url) => connect(state, url),
+            None => state,
+        };
         let client = TestClient::with_state(state);
         Self {
             database,
             client,
             mail,
         }
+    }
+
+    /// Another replica of this fixture's server, on its database and configuration, with a bus
+    /// to the Valkey at `url`.
+    pub fn replica(&self, url: &str) -> TestClient {
+        let state = server(
+            self.state().config().clone(),
+            self.pool().clone(),
+            &self.mail,
+        );
+        TestClient::with_state(connect(state, url))
+    }
+
+    /// As [`Fixture::new`], with the Community member cap in force.
+    pub async fn capped(prefix: &'static str) -> Self {
+        let fixture = Self::new(prefix).await;
+        fixture.state().cap_members();
+        fixture
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -88,6 +120,7 @@ impl Fixture {
             id: body["user"]["id"].as_str().unwrap().parse().unwrap(),
             email,
             token: body["access_token"].as_str().unwrap().to_owned(),
+            refresh: body["refresh_token"].as_str().unwrap().to_owned(),
         }
     }
 
@@ -109,9 +142,9 @@ impl Fixture {
             .await
     }
 
-    /// Installs a Team or Enterprise license that is active, as the admin would.
-    pub async fn license(&self, admin: &Account, tier: Tier) {
-        self.install(admin, &active(tier)).await;
+    /// Installs an Enterprise license that is active, as the admin would.
+    pub async fn license(&self, admin: &Account) {
+        self.install(admin, &active()).await;
     }
 
     pub async fn install(&self, admin: &Account, key: &str) {
@@ -221,35 +254,62 @@ impl Fixture {
     }
 }
 
+fn server(config: Config, pool: PgPool, mail: &Arc<Recording>) -> AppState {
+    let state = AppState::new_with_mail(
+        config,
+        pool,
+        None,
+        Some(Arc::new(AccountMail::new(mail.clone()))),
+    );
+    state.disable_mcp();
+    state.install_keyring(keyring());
+    state
+}
+
+fn connect(state: AppState, url: &str) -> AppState {
+    let bus = Bus::connect(url, state.master_key(), Gauge::noop());
+    state.with_bus(bus)
+}
+
 pub fn keyring() -> Keyring {
     let signing = SigningKey::from_bytes(&SEED);
     Keyring::new([TrustedKey::new(KEY_ID, signing.verifying_key().to_bytes()).unwrap()]).unwrap()
 }
 
-fn expiring(tier: Tier, expires_in: TimeDelta) -> String {
+fn expiring(expires_in: TimeDelta, plan: Option<Plan>) -> String {
     let expires_at = Utc::now().trunc_subsecs(0) + expires_in;
     sign(
         &Payload {
             id: Uuid::new_v4(),
             customer: "Acme Ltd".into(),
-            tier,
             seats: SEATS,
             issued_at: expires_at - TimeDelta::days(365),
             expires_at,
             key_id: KEY_ID.into(),
+            subscription: None,
+            plan,
         },
         &SigningKey::from_bytes(&SEED),
     )
 }
 
-pub fn active(tier: Tier) -> String {
-    expiring(tier, TimeDelta::days(365))
+/// An Enterprise license that names no plan, as every key signed before plans did.
+pub fn active() -> String {
+    expiring(TimeDelta::days(365), None)
 }
 
-pub fn grace(tier: Tier) -> String {
-    expiring(tier, -TimeDelta::days(1))
+pub fn grace() -> String {
+    expiring(-TimeDelta::days(1), None)
 }
 
-pub fn lapsed(tier: Tier) -> String {
-    expiring(tier, -TimeDelta::days(GRACE_DAYS + 1))
+pub fn lapsed() -> String {
+    expiring(-TimeDelta::days(GRACE_DAYS + 1), None)
+}
+
+pub fn team() -> String {
+    expiring(TimeDelta::days(365), Some(Plan::Team))
+}
+
+pub fn lapsed_team() -> String {
+    expiring(-TimeDelta::days(GRACE_DAYS + 1), Some(Plan::Team))
 }
