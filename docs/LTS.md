@@ -1,9 +1,5 @@
 # Long-term support releases
 
-> **DRAFT, to be confirmed.** The support window, the branch cadence and the
-> backport criteria below are a proposal. Nothing here is a commitment until
-> this notice is removed. No LTS branch has been cut yet.
-
 Zone Enterprise includes long-term support (LTS) releases: a release line that
 receives only security and data-safety fixes for a year, published as signed
 images in a registry that only a valid Enterprise license can pull from. This
@@ -23,7 +19,7 @@ with Compose and Helm, and how maintainers cut a branch.
 
 ## Policy
 
-### Support window (DRAFT, to be confirmed)
+### Support window
 
 - Every six months, a `release/X.Y-lts` branch is cut from the commit tagged
   `vX.Y.0`.
@@ -36,7 +32,7 @@ with Compose and Helm, and how maintainers cut a branch.
   [SUPPORT.md](SUPPORT.md) for what a support request needs, starting with the
   license ID.
 
-### What gets backported (DRAFT, to be confirmed)
+### What gets backported
 
 Only these changes go onto an LTS branch:
 
@@ -264,7 +260,7 @@ releases come from regular releases only.
 
 ## Cutting a branch
 
-For maintainers. Every six months (DRAFT), from the `vX.Y.0` commit:
+For maintainers. Every six months, from the `vX.Y.0` commit:
 
 ```sh
 git fetch origin --tags
@@ -318,7 +314,7 @@ job.
 1. Branch from `release/X.Y-lts`, cherry-pick the fix from `main` with
    `git cherry-pick -x`, and open a pull request into `release/X.Y-lts`.
 2. Merge it once CI is green and the change meets
-   [the backport criteria](#what-gets-backported-draft-to-be-confirmed).
+   [the backport criteria](#what-gets-backported).
 3. Tag the merge commit with the next patch, `vX.Y.(Z+1)-lts`, and push the
    tag.
 

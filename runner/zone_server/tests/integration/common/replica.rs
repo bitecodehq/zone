@@ -29,6 +29,7 @@ const STARTUP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(100);
 const ATTEMPTS: usize = 3;
 const BIND_FAILURE: &str = "Failed to bind";
+const LISTENING: &str = "Listening on 127.0.0.1:";
 const LOG_TAIL_LINES: usize = 200;
 
 pub struct Replica {
@@ -43,10 +44,15 @@ impl Replica {
     /// Starts a replica and waits until it answers `/health`. A port another
     /// test took between choosing and binding it is retried on a new one.
     pub async fn start(environment: &Environment) -> Self {
+        Self::start_from(environment, free_port()).await
+    }
+
+    /// Starts a replica trying `port` first, then free ports.
+    pub async fn start_from(environment: &Environment, port: u16) -> Self {
         let mut failure = String::new();
+        let mut port = port;
         for _ in 0..ATTEMPTS {
             let home = TempDir::new().expect("a home for the replica");
-            let port = free_port();
             let log = File::create(home.path().join(LOG)).expect("the replica's log");
             let variables = environment.variables(port, home.path());
             let name = variables
@@ -76,6 +82,7 @@ impl Replica {
                 Err(log) if log.contains(BIND_FAILURE) => failure = log,
                 Err(log) => panic!("the replica never became healthy:\n{}", tail(&log)),
             }
+            port = free_port();
         }
         panic!("no port the replica could bind:\n{}", tail(&failure));
     }
@@ -86,7 +93,8 @@ impl Replica {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return Err(self.log());
             }
-            if let Ok(response) = self.http.get(self.url(HEALTH)).send().await
+            if self.listening()
+                && let Ok(response) = self.http.get(self.url(HEALTH)).send().await
                 && response.status() == StatusCode::OK
             {
                 return Ok(());
@@ -94,6 +102,16 @@ impl Replica {
             tokio::time::sleep(POLL).await;
         }
         Err(self.log())
+    }
+
+    /// Whether this process, not another server that took the port first, bound it.
+    fn listening(&self) -> bool {
+        let log = self.log();
+        let announcement = format!("{LISTENING}{}", self.port);
+        log.match_indices(&announcement).any(|(index, _)| {
+            !log[index + announcement.len()..]
+                .starts_with(|character: char| character.is_ascii_digit())
+        })
     }
 
     pub fn port(&self) -> u16 {
