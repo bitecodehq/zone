@@ -95,7 +95,7 @@ const secondWorkspace = { id: 'ws-2', name: 'Second Workspace', organization_id:
 
 let currentWorkspace = firstWorkspace;
 let modelsError: string | null = null;
-let modelsLoading = false;
+let listed: (typeof toolModel)[] | null = null;
 let installed = [toolModel];
 let workspaceProviders: WorkspaceChatProviders | null = null;
 let creation: Response;
@@ -106,9 +106,10 @@ Element.prototype.scrollIntoView = mock();
 mock.module('../../models', () => ({
   useModels: () => ({
     models: installed,
-    loading: modelsLoading,
+    loading: false,
     error: modelsError,
     refresh: mock(),
+    list: async () => listed ?? installed,
     deleteModel: mock(),
   }),
 }));
@@ -221,7 +222,7 @@ describe('ChatsPage new chat', () => {
   beforeEach(() => {
     currentWorkspace = firstWorkspace;
     modelsError = null;
-    modelsLoading = false;
+    listed = null;
     installed = [toolModel];
     workspaceProviders = null;
     projects = [];
@@ -264,10 +265,11 @@ describe('ChatsPage new chat', () => {
     });
   });
 
-  it('waits for the installed models before repeating a local model', async () => {
-    modelsLoading = true;
+  it('reads the installed models again rather than starting on a list still loading', async () => {
     installed = [];
-    workspaceProviders = {
+    listed = [toolModel];
+
+    const body = await createdOn({
       default: selfHosted,
       providers: offers,
       recent: {
@@ -277,16 +279,9 @@ describe('ChatsPage new chat', () => {
         model_name: 'llama3.2',
         offline: false,
       },
-    };
-    const { rerender } = render(page());
-    const buttons = await screen.findAllByRole('button', { name: 'New chat' });
-    for (const button of buttons) expect(button).toBeDisabled();
+    });
 
-    modelsLoading = false;
-    installed = [toolModel];
-    rerender(page());
-
-    expect(await created()).toMatchObject({ model_name: 'llama3.2', title: 'Chat with llama3.2' });
+    expect(body).toMatchObject({ model_name: 'llama3.2', title: 'Chat with llama3.2' });
   });
 
   it('reads the settings again on every click rather than only on mount', async () => {

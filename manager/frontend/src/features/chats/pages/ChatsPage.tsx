@@ -149,7 +149,7 @@ const failure = (prefix: string, error: unknown): string =>
 export default function ChatsPage() {
   const { isAuthenticated, user } = useAuth();
   const { currentWorkspace } = useWorkspace();
-  const { models, loading: modelsLoading } = useModels(currentWorkspace?.id);
+  const { models, list: listModels } = useModels(currentWorkspace?.id);
   const {
     providers: workspaceProviders,
     error: workspaceProvidersError,
@@ -161,7 +161,6 @@ export default function ChatsPage() {
   const [selectedChatId, setSelectedChatId] = useState<string | null>(() => searchParams.get('id'));
   const linkedMessageId = searchParams.get('message');
   const [creating, setCreating] = useState(false);
-  const startable = !creating && !modelsLoading;
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
@@ -583,7 +582,7 @@ export default function ChatsPage() {
   };
 
   const handleNewChat = async () => {
-    if (!startable) return;
+    if (creating) return;
     if (!isAuthenticated) {
       setOperationError('You must be logged in to create a chat');
       return;
@@ -596,9 +595,14 @@ export default function ChatsPage() {
     setOperationError(null);
     setCreating(true);
     try {
-      const providers = (await refreshWorkspaceProviders()) ?? workspaceProviders;
+      const [freshProviders, freshModels] = await Promise.all([
+        refreshWorkspaceProviders(),
+        listModels(),
+      ]);
+      const providers = freshProviders ?? workspaceProviders;
+      const installed = freshModels ?? models;
       const chat = await createChat(
-        newChatRequest(workspaceId, newChatSettings(providers, models), providers, models)
+        newChatRequest(workspaceId, newChatSettings(providers, installed), providers, installed)
       );
       selectChat(chat.id);
     } catch (error) {
@@ -1134,7 +1138,7 @@ export default function ChatsPage() {
             onClick={() => {
               void handleNewChat();
             }}
-            disabled={!startable}
+            disabled={creating}
           >
             <PlusIcon />
           </button>
@@ -1299,7 +1303,7 @@ export default function ChatsPage() {
             action={
               !showArchived ? (
                 <Button
-                  disabled={!startable}
+                  disabled={creating}
                   onClick={() => {
                     void handleNewChat();
                   }}
@@ -2116,7 +2120,7 @@ export default function ChatsPage() {
               action={
                 <Button
                   variant="primary"
-                  disabled={!startable}
+                  disabled={creating}
                   onClick={() => {
                     void handleNewChat();
                   }}

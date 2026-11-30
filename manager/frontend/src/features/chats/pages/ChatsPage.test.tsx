@@ -216,6 +216,7 @@ mock.module('../../models', () => ({
       loading: false,
       error: null,
       refresh: mock(),
+      list: async () => listedModels,
       deleteModel: mock(),
     };
   },
