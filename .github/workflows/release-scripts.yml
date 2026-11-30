@@ -6,12 +6,14 @@ on:
     paths:
       - '.github/scripts/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/release-channels.yml'
       - '.github/workflows/release-scripts.yml'
       - '.github/workflows/mobile.yml'
   pull_request:
     paths:
       - '.github/scripts/**'
       - '.github/workflows/release.yml'
+      - '.github/workflows/release-channels.yml'
       - '.github/workflows/release-scripts.yml'
       - '.github/workflows/mobile.yml'
 
