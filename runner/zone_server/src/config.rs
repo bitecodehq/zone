@@ -19,16 +19,23 @@ use uuid::Uuid;
 use zone_core::flag::Flag;
 
 use crate::services::hosts::Hosts;
+use crate::services::license::renewal;
 use crate::services::login::claude::ROOT_PATH;
+use crate::services::members::ADMISSION_WAIT;
+use crate::services::sso::parse_permit::PARSE_PERMIT_WAIT;
 use crate::workers::evaluation::EvaluationSettings;
 
 mod environment;
+mod shutdown;
+pub mod trusted_proxies;
 
 pub use abnegate_comfy::Config as ComfyUiConfig;
 pub use abnegate_llm::catalog::DEFAULT_GPT4ALL_MODELS_URL;
 pub use abnegate_llm::catalog::DEFAULT_HUGGINGFACE_MODELS_URL;
 pub use abnegate_search::WebSearchConfig;
 pub use environment::Environment;
+pub use shutdown::Shutdown;
+pub use trusted_proxies::TrustedProxies;
 
 /// GitHub's own REST origin, which `GITHUB_API_URL` overrides for GitHub
 /// Enterprise. The origin answers only for repositories on the host it names,
@@ -76,6 +83,9 @@ pub struct Config {
     pub jwt_access_lifetime: u64,
     /// JWT refresh token lifetime in seconds (default: 604800 = 7 days)
     pub jwt_refresh_lifetime: u64,
+    /// How long a session lasts from sign-in, however often it refreshes, in seconds (default:
+    /// 2592000 = 30 days)
+    pub session_lifetime: u64,
     /// The instance-wide default backend.
     pub model_backend: ModelBackend,
     /// Coding agent CLIs that organizations sign in to.
@@ -147,6 +157,20 @@ pub struct Config {
     pub mcp_commands: bool,
     /// Code quality evaluation around each task run (`ZONE_TASK_EVALUATION*`).
     pub evaluation: EvaluationSettings,
+    /// Automatic renewal of an Enterprise license (`ZONE_LICENSE_RENEWAL*`).
+    pub license_renewal: renewal::Settings,
+    /// How a SIGTERM drains the server (`ZONE_SHUTDOWN_*`).
+    pub shutdown: Shutdown,
+    /// The peers whose `X-Forwarded-For` names the client (`ZONE_TRUSTED_PROXIES`).
+    pub trusted_proxies: TrustedProxies,
+    /// Single sign-on starts and SAML posts one client address may make a minute
+    /// (`ZONE_SSO_REQUESTS_PER_MINUTE`).
+    pub sso_requests_per_minute: u32,
+    /// How long a SAML post waits for a response check to free up before it is refused.
+    pub saml_permit_wait: Duration,
+    /// How long an addition at the Community member cap waits for its turn before it is refused
+    /// as busy.
+    pub admission_wait: Duration,
 }
 
 /// The instance-wide default backend.
@@ -271,6 +295,11 @@ const MCP_ENABLED: &str = "ZONE_MCP_ENABLED";
 
 /// Whether the API may create MCP servers that run a host command.
 const MCP_COMMANDS: &str = "ZONE_MCP_COMMANDS";
+
+/// Single sign-on starts and SAML posts one client address may make a minute.
+const SSO_REQUESTS_PER_MINUTE: &str = "ZONE_SSO_REQUESTS_PER_MINUTE";
+
+pub const DEFAULT_SSO_REQUESTS_PER_MINUTE: u32 = 120;
 
 const DEFAULT_CALLBACK_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -640,6 +669,23 @@ fn endpoint(
     Ok(url)
 }
 
+fn sso_requests_per_minute(value: Option<String>) -> Result<u32, ConfigError> {
+    match value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => Ok(DEFAULT_SSO_REQUESTS_PER_MINUTE),
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or(ConfigError::Invalid(
+                "ZONE_SSO_REQUESTS_PER_MINUTE must be a whole number of at least 1",
+            )),
+    }
+}
+
 /// The configured whole number of seconds, else [`DEFAULT_USAGE_TTL`].
 fn usage_ttl(value: Option<String>) -> Result<Duration, ConfigError> {
     match value
@@ -911,7 +957,6 @@ impl AutoProjectConfig {
 const GITHUB_PULL_REQUEST_TTL: &str = "ZONE_GITHUB_PULL_REQUEST_TTL_SECONDS";
 const GITHUB_RELEASE_TTL: &str = "ZONE_GITHUB_RELEASE_TTL_SECONDS";
 const GITHUB_RELEASE_WINDOW_DAYS: &str = "ZONE_GITHUB_RELEASE_WINDOW_DAYS";
-const GITHUB_OPEN_PULL_REQUEST_LIMIT: &str = "ZONE_GITHUB_OPEN_PULL_REQUEST_LIMIT";
 const GITHUB_ADMIN_MERGE: &str = "ZONE_GITHUB_ADMIN_MERGE";
 
 const DEFAULT_PULL_REQUEST_TTL_SECONDS: u64 = 45;
@@ -923,16 +968,12 @@ const MINIMUM_RELEASE_WINDOW_DAYS: u64 = 1;
 pub const MAXIMUM_RELEASE_WINDOW_DAYS: u64 = 90;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const MINIMUM_PIPELINE_HORIZON: Duration = DAY;
-const DEFAULT_OPEN_PULL_REQUEST_LIMIT: u64 = 50;
-const MINIMUM_OPEN_PULL_REQUEST_LIMIT: u64 = 1;
-const MAXIMUM_OPEN_PULL_REQUEST_LIMIT: u64 = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubConfig {
     pub pull_request_ttl: Duration,
     pub release_ttl: Duration,
     pub release_window_days: u32,
-    pub open_pull_request_limit: u32,
     pub admin_merge: bool,
 }
 
@@ -942,7 +983,6 @@ impl Default for GithubConfig {
             pull_request_ttl: Duration::from_secs(DEFAULT_PULL_REQUEST_TTL_SECONDS),
             release_ttl: Duration::from_secs(DEFAULT_RELEASE_TTL_SECONDS),
             release_window_days: DEFAULT_RELEASE_WINDOW_DAYS as u32,
-            open_pull_request_limit: DEFAULT_OPEN_PULL_REQUEST_LIMIT as u32,
             admin_merge: false,
         }
     }
@@ -968,12 +1008,6 @@ impl GithubConfig {
                 DEFAULT_RELEASE_WINDOW_DAYS,
                 MINIMUM_RELEASE_WINDOW_DAYS,
                 MAXIMUM_RELEASE_WINDOW_DAYS,
-            ) as u32,
-            open_pull_request_limit: env_u64(
-                GITHUB_OPEN_PULL_REQUEST_LIMIT,
-                DEFAULT_OPEN_PULL_REQUEST_LIMIT,
-                MINIMUM_OPEN_PULL_REQUEST_LIMIT,
-                MAXIMUM_OPEN_PULL_REQUEST_LIMIT,
             ) as u32,
             admin_merge: env_truthy(GITHUB_ADMIN_MERGE, false),
         }
@@ -1311,6 +1345,10 @@ impl Config {
         chrono::Duration::seconds(self.jwt_refresh_lifetime as i64)
     }
 
+    pub fn session_lifetime(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.session_lifetime as i64)
+    }
+
     /// Get the encryption key
     pub fn encryption_key(&self) -> &str {
         &self.encryption_key
@@ -1436,6 +1474,10 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(604_800),
+            session_lifetime: env::var("SESSION_LIFETIME")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2_592_000),
             model_backend,
             agents,
             clones,
@@ -1472,6 +1514,15 @@ impl Config {
             mcp_enabled: Flag::environment(MCP_ENABLED, true),
             mcp_commands: Flag::environment(MCP_COMMANDS, false),
             evaluation: EvaluationSettings::from_process_environment(),
+            license_renewal: renewal::Settings::from_process_environment()
+                .map_err(|error| ConfigError::Invalid(error.message()))?,
+            shutdown: Shutdown::from_process_environment()?,
+            trusted_proxies: TrustedProxies::from_env()?,
+            sso_requests_per_minute: sso_requests_per_minute(
+                env::var(SSO_REQUESTS_PER_MINUTE).ok(),
+            )?,
+            saml_permit_wait: PARSE_PERMIT_WAIT,
+            admission_wait: ADMISSION_WAIT,
             chat: crate::services::chat::session::Settings::from_env().map_err(|_| {
                 ConfigError::Invalid(
                     "ZONE_CHAT_* settings must be positive integers within the supported range",
@@ -1494,6 +1545,7 @@ impl std::fmt::Debug for Config {
             .field("jwt_secret", &"[REDACTED]")
             .field("jwt_access_lifetime", &self.jwt_access_lifetime)
             .field("jwt_refresh_lifetime", &self.jwt_refresh_lifetime)
+            .field("session_lifetime", &self.session_lifetime)
             .field("model_backend", &self.model_backend)
             .field("agents", &self.agents)
             .field("litellm_host", &self.litellm_host)
@@ -1525,6 +1577,12 @@ impl std::fmt::Debug for Config {
             .field("mcp_enabled", &self.mcp_enabled)
             .field("mcp_commands", &self.mcp_commands)
             .field("evaluation", &self.evaluation)
+            .field("license_renewal", &self.license_renewal)
+            .field("shutdown", &self.shutdown)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("sso_requests_per_minute", &self.sso_requests_per_minute)
+            .field("saml_permit_wait", &self.saml_permit_wait)
+            .field("admission_wait", &self.admission_wait)
             .finish()
     }
 }
@@ -1540,6 +1598,10 @@ pub enum ConfigError {
     TooShort { name: &'static str, minimum: usize },
     #[error("Invalid configuration: GITHUB_API_URL is not a GitHub origin: {0}")]
     GitHubOrigin(PullRequestError),
+    #[error(
+        "Invalid configuration: ZONE_TRUSTED_PROXIES lists {0:?}, which is not an IP address or a network such as 172.31.0.0/24"
+    )]
+    TrustedProxy(String),
 }
 
 #[cfg(test)]
@@ -1575,6 +1637,7 @@ mod tests {
         "JWT_ACCESS_LIFETIME",
         "JWT_REFRESH_LIFETIME",
         "JWT_SECRET",
+        "SESSION_LIFETIME",
         "LITELLM_HOST",
         "LITELLM_KEY",
         "MODEL_SEARCH_PROXY_URL",
@@ -1607,12 +1670,15 @@ mod tests {
         evaluation::CATEGORIES_VARIABLE,
         evaluation::TOOL_TIMEOUT_VARIABLE,
         evaluation::BUDGET_VARIABLE,
+        renewal::ENABLED_VARIABLE,
+        renewal::URL_VARIABLE,
+        SSO_REQUESTS_PER_MINUTE,
+        trusted_proxies::VARIABLE,
     ];
-    const GITHUB_SETTINGS: [&str; 5] = [
+    const GITHUB_SETTINGS: [&str; 4] = [
         GITHUB_PULL_REQUEST_TTL,
         GITHUB_RELEASE_TTL,
         GITHUB_RELEASE_WINDOW_DAYS,
-        GITHUB_OPEN_PULL_REQUEST_LIMIT,
         GITHUB_ADMIN_MERGE,
     ];
     const INSTANCE_SERVERS: &str = "ZONE_MCP_SERVERS";
@@ -1659,6 +1725,7 @@ mod tests {
             jwt_secret: "test-secret-key-with-at-least-32-chars".to_string(),
             jwt_access_lifetime: 900,
             jwt_refresh_lifetime: 604800,
+            session_lifetime: 2_592_000,
             model_backend: ModelBackend::default(),
             agents: AgentConfig::default(),
             clones: std::env::temp_dir().join(DEFAULT_CLONES),
@@ -1689,6 +1756,12 @@ mod tests {
             mcp_enabled: true,
             mcp_commands: false,
             evaluation: EvaluationSettings::default(),
+            license_renewal: renewal::Settings::default(),
+            shutdown: Shutdown::default(),
+            trusted_proxies: TrustedProxies::default(),
+            sso_requests_per_minute: DEFAULT_SSO_REQUESTS_PER_MINUTE,
+            saml_permit_wait: PARSE_PERMIT_WAIT,
+            admission_wait: ADMISSION_WAIT,
         }
     }
 
@@ -2320,7 +2393,6 @@ mod tests {
                 pull_request_ttl: Duration::from_secs(45),
                 release_ttl: Duration::from_secs(120),
                 release_window_days: 7,
-                open_pull_request_limit: 50,
                 admin_merge: false,
             }
         );
@@ -2342,7 +2414,6 @@ mod tests {
         environment.set(GITHUB_PULL_REQUEST_TTL, "1");
         environment.set(GITHUB_RELEASE_TTL, "999999");
         environment.set(GITHUB_RELEASE_WINDOW_DAYS, "0");
-        environment.set(GITHUB_OPEN_PULL_REQUEST_LIMIT, "5000");
         environment.set(GITHUB_ADMIN_MERGE, "off");
         assert_eq!(
             GithubConfig::from_env(),
@@ -2350,7 +2421,6 @@ mod tests {
                 pull_request_ttl: Duration::from_secs(10),
                 release_ttl: Duration::from_secs(3600),
                 release_window_days: 1,
-                open_pull_request_limit: 200,
                 admin_merge: false,
             }
         );
@@ -2358,7 +2428,6 @@ mod tests {
         environment.set(GITHUB_PULL_REQUEST_TTL, "60");
         environment.set(GITHUB_RELEASE_TTL, "300");
         environment.set(GITHUB_RELEASE_WINDOW_DAYS, "500");
-        environment.set(GITHUB_OPEN_PULL_REQUEST_LIMIT, "0");
         environment.set(GITHUB_ADMIN_MERGE, "yes");
         assert_eq!(
             GithubConfig::from_env(),
@@ -2366,7 +2435,6 @@ mod tests {
                 pull_request_ttl: Duration::from_secs(60),
                 release_ttl: Duration::from_secs(300),
                 release_window_days: 90,
-                open_pull_request_limit: 1,
                 admin_merge: true,
             }
         );
@@ -2471,6 +2539,118 @@ mod tests {
                 "ZONE_MCP_ENABLED={value:?}"
             );
         }
+    }
+
+    #[test]
+    fn license_renewal_is_read_and_a_bad_url_stops_startup() {
+        let mut environment = Variables::isolated(ENVIRONMENT);
+        environment.set("JWT_SECRET", "12345678901234567890123456789012");
+        environment.set("ENCRYPTION_KEY", "abcdefghijklmnopqrstuvwxyz123456");
+        environment.set("DATABASE_URL", "postgres://database/zone");
+        environment.set("REDIS_URL", "redis://cache:6379");
+        environment.set("LITELLM_HOST", "http://models:4000");
+        environment.set("LITELLM_KEY", "models-key");
+
+        assert_eq!(
+            Config::from_env()
+                .expect("required values are present")
+                .license_renewal,
+            renewal::Settings::default()
+        );
+
+        environment.set(renewal::ENABLED_VARIABLE, "false");
+        environment.set(renewal::URL_VARIABLE, "http://signer:8080/licenses/renew");
+        let configured = Config::from_env()
+            .expect("required values are present")
+            .license_renewal;
+        assert!(!configured.enabled);
+        assert_eq!(configured.url.as_str(), "http://signer:8080/licenses/renew");
+
+        for (url, error) in [
+            ("not a url", renewal::SettingsError::Url),
+            (
+                "http://169.254.169.254/latest",
+                renewal::SettingsError::Metadata,
+            ),
+            (
+                "http://licenses.example.com/renew",
+                renewal::SettingsError::Plaintext,
+            ),
+        ] {
+            environment.set(renewal::URL_VARIABLE, url);
+            let refused = Config::from_env().map(|_| ()).unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::Invalid(message) if message == error.message()),
+                "{url}: {refused}"
+            );
+            assert!(!refused.to_string().contains(url), "{refused}");
+        }
+    }
+
+    fn required(environment: &mut Variables) {
+        environment.set("JWT_SECRET", "12345678901234567890123456789012");
+        environment.set("ENCRYPTION_KEY", "abcdefghijklmnopqrstuvwxyz123456");
+        environment.set("DATABASE_URL", "postgres://database/zone");
+        environment.set("REDIS_URL", "redis://cache:6379");
+        environment.set("LITELLM_HOST", "http://models:4000");
+        environment.set("LITELLM_KEY", "models-key");
+    }
+
+    #[test]
+    fn single_sign_on_limits_default_and_refuse_zero() {
+        let mut environment = Variables::isolated(ENVIRONMENT);
+        required(&mut environment);
+
+        let config = Config::from_env().expect("required values are present");
+        assert_eq!(
+            config.sso_requests_per_minute,
+            DEFAULT_SSO_REQUESTS_PER_MINUTE
+        );
+        assert_eq!(config.sso_requests_per_minute, 120);
+        assert_eq!(config.saml_permit_wait, PARSE_PERMIT_WAIT);
+        assert_eq!(config.admission_wait, ADMISSION_WAIT);
+        assert_eq!(config.admission_wait, Duration::from_secs(5));
+        assert_eq!(config.trusted_proxies, TrustedProxies::default());
+
+        environment.set(SSO_REQUESTS_PER_MINUTE, " 30 ");
+        assert_eq!(
+            Config::from_env()
+                .expect("a positive limit")
+                .sso_requests_per_minute,
+            30
+        );
+
+        for refused in ["0", "-1", "many", "1.5"] {
+            environment.set(SSO_REQUESTS_PER_MINUTE, refused);
+            let error = Config::from_env().map(|_| ()).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid(message) if message.contains(SSO_REQUESTS_PER_MINUTE)),
+                "{refused}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_are_read_and_an_invalid_entry_stops_startup() {
+        let mut environment = Variables::isolated(ENVIRONMENT);
+        required(&mut environment);
+        let edge: IpAddr = "172.31.0.7".parse().unwrap();
+
+        environment.set(trusted_proxies::VARIABLE, "172.31.0.0/24");
+        let trusted = Config::from_env().expect("a valid list").trusted_proxies;
+        assert!(trusted.trusts(edge));
+        assert!(!trusted.trusts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        environment.set(trusted_proxies::VARIABLE, "");
+        let trusted = Config::from_env().expect("an empty list").trusted_proxies;
+        assert!(!trusted.trusts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        environment.set(trusted_proxies::VARIABLE, "172.31.0.0/24,traefik");
+        let error = Config::from_env().map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::TrustedProxy(entry) if entry == "traefik"),
+            "{error}"
+        );
     }
 
     /// The environment picks the default every organization without an agent
@@ -2696,6 +2876,7 @@ mod tests {
         assert_eq!(defaults.port, 8000);
         assert_eq!(defaults.jwt_access_lifetime, 900);
         assert_eq!(defaults.jwt_refresh_lifetime, 604_800);
+        assert_eq!(defaults.session_lifetime, 2_592_000);
         assert_eq!(defaults.ollama_host, "http://ollama:11434");
         assert_eq!(defaults.cors_origins, ["*"]);
         assert!(!defaults.cors_allow_credentials);
@@ -2720,6 +2901,7 @@ mod tests {
         environment.set("PORT", "9001");
         environment.set("JWT_ACCESS_LIFETIME", "1200");
         environment.set("JWT_REFRESH_LIFETIME", "not-a-number");
+        environment.set("SESSION_LIFETIME", "86400");
         environment.set("OLLAMA_HOST", "http://ollama.test:11434");
         environment.set("GPT4ALL_MODELS_URL", "http://catalog.test/gpt4all");
         environment.set("HUGGINGFACE_MODELS_URL", "http://catalog.test/huggingface");
@@ -2754,6 +2936,7 @@ mod tests {
         assert_eq!(configured.port, 9001);
         assert_eq!(configured.jwt_access_lifetime, 1200);
         assert_eq!(configured.jwt_refresh_lifetime, 604_800);
+        assert_eq!(configured.session_lifetime, 86_400);
         assert_eq!(configured.ollama_host, "http://ollama.test:11434");
         assert_eq!(configured.gpt4all_models_url, "http://catalog.test/gpt4all");
         assert_eq!(

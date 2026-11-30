@@ -1,9 +1,12 @@
 import { Button } from '@zone/ui';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { MemberCapRefusal } from '../../enterprise/components/MemberCapRefusal';
+import { isMemberCapRefusal } from '../../enterprise/members';
 import AuthCard from '../components/AuthCard';
 import AuthStatus from '../components/AuthStatus';
 import { useAuth } from '../context';
+import { useSsoProviders } from '../hooks/useSsoProviders';
 import type { InvitationDetails } from '../types';
 import './InvitationAcceptPage.css';
 
@@ -13,12 +16,14 @@ export default function InvitationAcceptPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { isAuthenticated } = useAuth();
+  const sso = useSsoProviders();
 
   const token = searchParams.get('token');
   const [details, setDetails] = useState<InvitationDetails | null>(null);
   const [loading, setLoading] = useState(true);
   const [accepting, setAccepting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [capped, setCapped] = useState(false);
 
   const loadInvitation = useCallback(async () => {
     if (!token) {
@@ -34,7 +39,6 @@ export default function InvitationAcceptPage() {
       const invitationDetails = await client.getInvitationByToken(token);
       setDetails(invitationDetails);
 
-      // Check if expired
       if (new Date(invitationDetails.expires_at) < new Date()) {
         setError('This invitation has expired');
       }
@@ -54,13 +58,18 @@ export default function InvitationAcceptPage() {
 
     setAccepting(true);
     setError(null);
+    setCapped(false);
 
     try {
       const { client } = await import('../../../api/client');
       await client.acceptInvitation(token);
       navigate('/');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to accept invitation');
+      if (isMemberCapRefusal(err)) {
+        setCapped(true);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to accept invitation');
+      }
     } finally {
       setAccepting(false);
     }
@@ -177,18 +186,23 @@ export default function InvitationAcceptPage() {
         </div>
 
         {error && <div className="alert alert-error">{error}</div>}
+        {capped && <MemberCapRefusal className="alert alert-error" />}
 
         <div className="invitation-actions">
           {!isAuthenticated ? (
             <>
-              <p className="auth-notice">You need to be signed in to accept this invitation</p>
-              <div className="auth-buttons">
+              <p className="invitation-notice">
+                You need to be signed in to accept this invitation
+              </p>
+              <div className="invitation-buttons">
                 <Button onClick={handleLoginRedirect} variant="primary" size="lg">
                   Sign In
                 </Button>
-                <Button onClick={handleRegisterRedirect} variant="secondary" size="lg">
-                  Create Account
-                </Button>
+                {!sso?.required && (
+                  <Button onClick={handleRegisterRedirect} variant="secondary" size="lg">
+                    Create Account
+                  </Button>
+                )}
               </div>
             </>
           ) : isExpired ? (

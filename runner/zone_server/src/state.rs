@@ -5,12 +5,17 @@ use abnegate_agent::McpHub;
 use abnegate_exec::Niceness;
 use abnegate_http::{RateLimitConfig, RateLimiter};
 use abnegate_secret::MasterKey;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use sqlx::PgPool;
-use std::sync::{Arc, OnceLock};
+use std::num::NonZeroUsize;
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::sync::Semaphore;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 use zone_context::adapters::{
     AdapterRegistry, FilesystemAdapter, GitHubAdapter, GitLabAdapter, TextAdapter, WebAdapter,
@@ -18,19 +23,32 @@ use zone_context::adapters::{
 use zone_context::context::ContextService;
 use zone_context::embeddings::EmbeddingService;
 use zone_core::llm::{LlmBackend, cli};
+#[cfg(any(test, feature = "testing"))]
+use zone_enterprise::Keyring;
+use zone_enterprise::sso::{Oidc, saml};
+use zone_enterprise::{Edition, License, status};
 
 use crate::cache::Cache;
+use crate::cluster::Bus;
 #[cfg(test)]
 use crate::config::AgentConfig;
 use crate::config::{Config, ModelBackend};
+use crate::db::DbResult;
+use crate::drain::Drain;
 use crate::pull::PullRegistry;
 use crate::services::chat::pull_request::StatusCache;
+use crate::services::fleet::{Flight, Identity};
 use crate::services::github::snapshots::Snapshots;
 use crate::services::github_app::Provider;
+use crate::services::license::renewal;
+use crate::services::license::{Licenses, Stored};
+use crate::services::limit::{Limiter, Scope};
 use crate::services::mail::AccountMail;
 use crate::services::mcp_servers::hubs::Hubs;
 use crate::services::mcp_servers::status::Policy;
 use crate::services::network_denial::NetworkDenial;
+use crate::services::scim::{self, limit};
+use crate::services::sso::throttle::Throttle;
 use crate::services::task_progress::{self, TaskProgressBroadcaster};
 use crate::sync::SyncRegistry;
 use crate::train_jobs::TrainRegistry;
@@ -45,6 +63,14 @@ const MAX_CONCURRENT_TRAIN: usize = 1;
 const MAX_CONCURRENT_FRAME_EXTRACT: usize = 4;
 /// Without a sweep, every client the rate limiter has ever seen stays in it.
 const RATE_LIMITER_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
+
+fn read(limiter: &RwLock<Arc<scim::Limiter>>) -> Arc<scim::Limiter> {
+    Arc::clone(&limiter.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn max_concurrent_saml() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
 
 /// The adapters a source can be verified and fetched with.
 ///
@@ -102,7 +128,9 @@ struct AppStateInner {
     pub embedding_service: Option<Arc<dyn EmbeddingService>>,
     pub context_service: Option<Arc<ContextService>>,
     pub mail: Option<Arc<AccountMail>>,
-    pub rate_limiter: Arc<RateLimiter<Uuid>>,
+    pub limiter: Limiter<Uuid>,
+    pub scim_limiter: Arc<RwLock<Arc<scim::Limiter>>>,
+    pub sso_throttle: Arc<Throttle>,
     pub sync_registry: SyncRegistry,
     pub pull_registry: PullRegistry,
     /// The one LoRA training run. Survives the HTTP request that started it.
@@ -119,11 +147,18 @@ struct AppStateInner {
     /// Clip extracts queue here instead of 429ing, so a dump of hundreds of
     /// videos can run a few ffmpeg jobs at a time.
     pub frame_semaphore: Arc<Semaphore>,
+    /// SAML responses are parsed on the blocking pool, holding many times their size in memory
+    /// before any signature is checked, so one permit per core bounds that peak.
+    pub saml_semaphore: Arc<Semaphore>,
     /// The process's MCP hubs: the instance layer, connected once, and one
     /// per organization, each shared across chat turns.
     pub mcp: Hubs,
     pub github: OnceLock<Provider>,
     pub network_denial: OnceCell<NetworkDenial>,
+    pub licenses: Licenses,
+    pub renewal: OnceLock<Option<renewal::Client>>,
+    pub oidc: Oidc,
+    pub saml: saml::Client,
     /// Terminal frames for task runs, for sockets and waits to subscribe to.
     /// The process's one instance, which the writers that finish a run also
     /// publish to, so a state built per test observes the same runs.
@@ -132,6 +167,20 @@ struct AppStateInner {
     pub device_connections: DashMap<Uuid, u32>,
     pub pull_request_statuses: StatusCache,
     pub github_snapshots: Snapshots,
+    pub background: TaskTracker,
+    /// Relays live state to the other replicas. A process starts on its own
+    /// loopback, which reaches nobody, until [`AppState::with_bus`] gives it Valkey.
+    pub bus: Bus,
+    pub drain: Drain,
+    pub instance: Uuid,
+    pub runner: RwLock<Option<Uuid>>,
+    pub started: OnceLock<DateTime<Utc>>,
+    pub identity: OnceLock<Identity>,
+    pub registration: Flight,
+    /// Whether the Community member cap applies, which a test build leaves off
+    /// until a test opts in with [`AppState::cap_members`].
+    #[cfg(any(test, feature = "testing"))]
+    capped: AtomicBool,
 }
 
 impl AppState {
@@ -212,18 +261,26 @@ impl AppState {
         let master_key = crate::secret::derive(config.encryption_key())
             .expect("Encryption key should be valid (validated in Config::from_env)");
 
-        let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
-        let cleaned = Arc::clone(&rate_limiter);
+        let bus = Bus::loopback(&master_key);
+        let local = RateLimiter::new(RateLimitConfig::default());
+        let cleaned = local.clone();
+        let scim_limiter = Arc::new(RwLock::new(Arc::new(limit::limiter(bus.clone()))));
+        let scim_cleaned = Arc::clone(&scim_limiter);
+        let sso_throttle = Arc::new(Throttle::new(config.sso_requests_per_minute, bus.clone()));
+        let swept = Arc::clone(&sso_throttle);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(RATE_LIMITER_CLEANUP_INTERVAL);
             loop {
                 interval.tick().await;
                 cleaned.cleanup();
+                read(&scim_cleaned).cleanup();
+                swept.cleanup();
                 tracing::debug!("Rate limiter cleanup completed");
             }
         });
 
         let github_snapshots = Snapshots::new(&config.github);
+        let limiter = Limiter::new(local, bus.clone(), Scope::Gather);
 
         let mcp = Hubs::new(
             zone_routing::proxy(),
@@ -242,7 +299,9 @@ impl AppState {
                 embedding_service,
                 context_service,
                 mail,
-                rate_limiter,
+                limiter,
+                scim_limiter,
+                sso_throttle,
                 sync_registry: SyncRegistry::new(Arc::clone(&master_key)),
                 pull_registry: PullRegistry::new(),
                 train_jobs: TrainRegistry::new(),
@@ -250,15 +309,119 @@ impl AppState {
                 index_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INDEX)),
                 train_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TRAIN)),
                 frame_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FRAME_EXTRACT)),
+                saml_semaphore: Arc::new(Semaphore::new(max_concurrent_saml())),
                 mcp,
                 github: OnceLock::new(),
                 network_denial: OnceCell::new(),
+                licenses: Licenses::new(),
+                renewal: OnceLock::new(),
+                oidc: Oidc::new(),
+                saml: saml::Client::new(),
                 task_progress: task_progress::progress(),
                 device_connections: DashMap::new(),
                 pull_request_statuses: StatusCache::default(),
                 github_snapshots,
+                background: TaskTracker::new(),
+                bus,
+                drain: Drain::default(),
+                instance: Uuid::new_v4(),
+                runner: RwLock::new(None),
+                started: OnceLock::new(),
+                identity: OnceLock::new(),
+                registration: Flight::default(),
+                #[cfg(any(test, feature = "testing"))]
+                capped: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Replaces the bus, and with it the Valkey the rate limit, the
+    /// sign-in throttle and the SCIM limits count in. It must be called
+    /// before the state is cloned, while nothing else can be holding the bus
+    /// it replaces. The replaced throttle shares its local state with the
+    /// new one, so the cleanup task still sweeps what is counted.
+    pub fn with_bus(mut self, bus: Bus) -> Self {
+        let inner =
+            Arc::get_mut(&mut self.inner).expect("the bus is replaced before the state is shared");
+        inner.limiter = inner.limiter.with_bus(bus.clone());
+        inner.sso_throttle = Arc::new(inner.sso_throttle.with_bus(bus.clone()));
+        let scim_limiter = read(&inner.scim_limiter).with_bus(bus.clone());
+        *inner
+            .scim_limiter
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(scim_limiter);
+        inner.bus = bus;
+        self
+    }
+
+    /// The bus to the other replicas.
+    pub fn bus(&self) -> &Bus {
+        &self.inner.bus
+    }
+
+    /// Whether the process is stopping, and its WebSockets with it.
+    pub fn drain(&self) -> &Drain {
+        &self.inner.drain
+    }
+
+    /// Writes that finish off work already delivered, which the server waits
+    /// for when it stops serving.
+    pub fn background(&self) -> &TaskTracker {
+        &self.inner.background
+    }
+
+    /// This process's own id, fresh for each state, which tells its runner row apart from a
+    /// restarted or rival process registered under the same name.
+    pub fn instance(&self) -> Uuid {
+        self.inner.instance
+    }
+
+    /// The runner this process registered as, once it has.
+    pub fn runner(&self) -> Option<Uuid> {
+        *self
+            .inner
+            .runner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_runner(&self, runner: Uuid) {
+        *self
+            .inner
+            .runner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(runner);
+    }
+
+    /// When this process first registered as a runner, by the database's clock: the start the
+    /// fleet orders the processes sharing a runner name by. A process registers at boot, before
+    /// any worker starts, so it is the process's start without the hosts' clocks having to agree.
+    pub fn started(&self) -> Option<DateTime<Utc>> {
+        self.inner.started.get().copied()
+    }
+
+    /// Keeps the first start recorded.
+    pub fn set_started(&self, started: DateTime<Utc>) {
+        let _ = self.inner.started.set(started);
+    }
+
+    /// The one lazy registration as a runner that concurrent claims share.
+    pub fn registration(&self) -> &Flight {
+        &self.inner.registration
+    }
+
+    /// What this process registers as a runner with: [`Identity::detected`] unless
+    /// [`Self::set_identity`] ran first.
+    pub fn identity(&self) -> &Identity {
+        self.inner.identity.get_or_init(Identity::detected)
+    }
+
+    /// Panics if the identity was already read or set.
+    pub fn set_identity(&self, identity: Identity) {
+        assert!(
+            self.inner.identity.set(identity).is_ok(),
+            "set_identity must run before the first identity() call"
+        );
     }
 
     /// What GitHub last said of each pull request a chat opened.
@@ -311,9 +474,49 @@ impl AppState {
         self.inner.mail.as_ref()
     }
 
-    /// Get the rate limiter
-    pub fn rate_limiter(&self) -> &Arc<RateLimiter<Uuid>> {
-        &self.inner.rate_limiter
+    /// The context-gather rate limit, shared by every replica on the bus's Valkey.
+    pub fn limiter(&self) -> &Limiter<Uuid> {
+        &self.inner.limiter
+    }
+
+    pub fn scim_limiter(&self) -> Arc<scim::Limiter> {
+        read(&self.inner.scim_limiter)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_scim(&self, requests: u32, window: Duration) {
+        self.replace_scim_limiter(scim::Limiter::new(
+            requests,
+            window,
+            limit::ADDRESS_FAILURES,
+            limit::RELOAD,
+            self.inner.bus.clone(),
+        ));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_scim_addresses(&self, failures: u32) {
+        self.replace_scim_limiter(scim::Limiter::new(
+            limit::REQUESTS,
+            limit::WINDOW,
+            failures,
+            limit::RELOAD,
+            self.inner.bus.clone(),
+        ));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn replace_scim_limiter(&self, limiter: scim::Limiter) {
+        *self
+            .inner
+            .scim_limiter
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(limiter);
+    }
+
+    /// The per-address limit on single sign-on starts and SAML posts.
+    pub fn sso_throttle(&self) -> &Throttle {
+        &self.inner.sso_throttle
     }
 
     /// Get the index semaphore for limiting concurrent indexing operations
@@ -329,6 +532,12 @@ impl AppState {
     /// Permits for clip extracts. Waiters queue rather than 429.
     pub fn frame_semaphore(&self) -> &Arc<Semaphore> {
         &self.inner.frame_semaphore
+    }
+
+    /// Permits for checking SAML responses. A post waits `saml_permit_wait` for one, then is
+    /// refused.
+    pub fn saml_semaphore(&self) -> &Arc<Semaphore> {
+        &self.inner.saml_semaphore
     }
 
     /// Get the sync registry
@@ -445,6 +654,91 @@ impl AppState {
             "install_network_denial must run before the first network_denial() call"
         );
     }
+
+    pub fn licenses(&self) -> &Licenses {
+        &self.inner.licenses
+    }
+
+    /// The client the renewal sweep asks the license server with, decided once so the sweep and
+    /// the renewal mode the license API reports agree. `None` when renewal is off or its client
+    /// did not build, and nothing renews.
+    pub fn renewal(&self) -> Option<&renewal::Client> {
+        self.inner
+            .renewal
+            .get_or_init(|| renewal::Client::configured(&self.inner.config.license_renewal))
+            .as_ref()
+    }
+
+    /// Stands in for a renewal client that did not build. Panics if [`Self::renewal`] already
+    /// decided.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn without_renewal(&self) {
+        assert!(
+            self.inner.renewal.set(None).is_ok(),
+            "without_renewal must run before the first renewal() call"
+        );
+    }
+
+    pub fn oidc(&self) -> &Oidc {
+        &self.inner.oidc
+    }
+
+    pub fn saml(&self) -> &saml::Client {
+        &self.inner.saml
+    }
+
+    pub async fn license(&self) -> Option<License> {
+        self.inner.licenses.current(&self.inner.db).await
+    }
+
+    /// The license as last read from the database, for enforcement that must fail closed: see
+    /// [`Licenses::settled`].
+    pub async fn settled_license(&self) -> DbResult<Option<License>> {
+        self.inner.licenses.settled(&self.inner.db).await
+    }
+
+    /// [`Self::settled_license`] as the key stored, verified or not.
+    pub async fn stored_license(&self) -> DbResult<Stored> {
+        self.inner.licenses.stored(&self.inner.db).await
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn cap_members(&self) {
+        self.inner.capped.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn members_capped(&self) -> bool {
+        self.inner.capped.load(Ordering::Relaxed)
+    }
+
+    pub async fn edition(&self) -> Edition {
+        Edition::from(self.license().await.as_ref())
+    }
+
+    /// Panics if a keyring is already in place.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn install_keyring(&self, keyring: Keyring) {
+        self.inner.licenses.install_keyring(keyring);
+    }
+
+    /// Loads what the server reads before it takes requests. Work that scales with stored data,
+    /// such as rebasing audit positions after a restore, belongs to a background worker: a boot
+    /// that waits on it outlasts the liveness probe and is killed before it finishes.
+    pub async fn prepare(&self) {
+        match self.licenses().load(self.db()).await {
+            Ok(stored) => tracing::info!(
+                edition = %Edition::from(stored.license()),
+                status = %status(stored.license(), Utc::now()),
+                "License loaded"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "Could not load the license; running as Community until it loads")
+            }
+        }
+        self.mcp().configured().await;
+        self.network_denial().await.announce();
+    }
 }
 
 /// Decrements the live-connection count for a device when the socket ends.
@@ -475,6 +769,12 @@ impl AppState {
 
 #[cfg(test)]
 const LAZY_DATABASE: &str = "postgres://localhost/test";
+
+#[cfg(test)]
+const TEST_SAML_PERMIT_WAIT: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+const TEST_ADMISSION_WAIT: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 const UNREACHABLE_DATABASE: &str = "postgres://127.0.0.1:1/unreachable";
@@ -510,6 +810,11 @@ fn lazy(database: &str) -> PgPool {
 #[cfg(test)]
 pub(crate) const UNREACHABLE_USAGE: &str = "http://127.0.0.1:1";
 
+/// A loopback port nothing listens on, the instance's LiteLLM in a test's config unless the test
+/// mocks it, so no test registers spend keys with a LiteLLM running on this machine.
+#[cfg(test)]
+pub(crate) const UNREACHABLE_LITELLM: &str = "http://127.0.0.1:9";
+
 #[cfg(test)]
 pub(crate) fn test_agents() -> AgentConfig {
     AgentConfig {
@@ -530,9 +835,10 @@ pub(crate) fn test_config() -> Config {
         jwt_secret: "test-secret-key-with-at-least-32-chars".to_string(),
         jwt_access_lifetime: 900,
         jwt_refresh_lifetime: 604800,
+        session_lifetime: 2_592_000,
         model_backend: Default::default(),
         agents: test_agents(),
-        litellm_host: "http://localhost:4000".to_string(),
+        litellm_host: UNREACHABLE_LITELLM.to_string(),
         litellm_key: "test-key".to_string(),
         ollama_host: "http://localhost:11434".to_string(),
         gpt4all_models_url: crate::config::DEFAULT_GPT4ALL_MODELS_URL.to_string(),
@@ -549,6 +855,8 @@ pub(crate) fn test_config() -> Config {
         comfyui: crate::services::comfy::settings::development(),
         source_index: Default::default(),
         evaluation: Default::default(),
+        license_renewal: Default::default(),
+        shutdown: Default::default(),
         monitoring: Default::default(),
         chat: Default::default(),
         train_upload_limit_mb: 512,
@@ -560,6 +868,10 @@ pub(crate) fn test_config() -> Config {
         connect_urls: Vec::new(),
         mcp_enabled: true,
         mcp_commands: false,
+        trusted_proxies: Default::default(),
+        sso_requests_per_minute: crate::config::DEFAULT_SSO_REQUESTS_PER_MINUTE,
+        saml_permit_wait: TEST_SAML_PERMIT_WAIT,
+        admission_wait: TEST_ADMISSION_WAIT,
     }
 }
 
@@ -573,6 +885,7 @@ mod tests {
     use abnegate_notify::MockMailer;
     use abnegate_secret::SecretValue;
     use abnegate_vcs::pull_request::ApplicationId;
+    use std::net::IpAddr;
     use std::num::{NonZeroU8, NonZeroU32};
     use std::path::PathBuf;
     use zone_context::embeddings::providers::MockEmbeddingService;
@@ -607,6 +920,144 @@ mod tests {
                 Duration::from_millis(250)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn every_clone_shares_one_license_service() {
+        let state = AppState::for_tests();
+        let clone = state.clone();
+
+        assert!(std::ptr::eq(state.licenses(), clone.licenses()));
+        assert!(std::ptr::eq(
+            state.licenses().keyring(),
+            clone.licenses().keyring()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_state_starts_on_a_loopback_bus_that_with_bus_replaces() {
+        let state = AppState::for_tests();
+        assert!(!state.bus().connected());
+        let bus = Bus::loopback(state.master_key());
+        let instance = bus.instance();
+
+        let state = state.with_bus(bus);
+
+        assert_eq!(state.bus().instance(), instance);
+        assert_eq!(state.clone().bus().instance(), instance);
+    }
+
+    #[tokio::test]
+    async fn a_state_moved_to_another_bus_keeps_counting_sign_ins_where_it_left_off() {
+        let state = AppState::for_tests();
+        let client = Some(IpAddr::from([198, 51, 100, 7]));
+        for _ in 0..state.config().sso_requests_per_minute {
+            assert!(state.sso_throttle().check(client).await.allowed);
+        }
+        let bus = Bus::loopback(state.master_key());
+
+        let state = state.with_bus(bus);
+
+        assert!(!state.sso_throttle().check(client).await.allowed);
+    }
+
+    #[tokio::test]
+    async fn a_state_moved_to_another_bus_keeps_counting_scim_requests_where_it_left_off() {
+        let state = AppState::for_tests();
+        let organization = Uuid::new_v4();
+        for _ in 0..limit::REQUESTS {
+            assert!(state.scim_limiter().check(organization).await.allowed);
+        }
+        let bus = Bus::loopback(state.master_key());
+
+        let state = state.with_bus(bus);
+
+        assert!(!state.scim_limiter().check(organization).await.allowed);
+    }
+
+    #[tokio::test]
+    async fn every_state_is_its_own_process_instance() {
+        let state = AppState::for_tests();
+        assert_eq!(state.instance(), state.clone().instance());
+        assert_ne!(state.instance(), AppState::for_tests().instance());
+    }
+
+    #[tokio::test]
+    async fn a_state_has_no_runner_until_it_registers() {
+        let state = AppState::for_tests();
+        assert_eq!(state.runner(), None);
+        let runner = Uuid::new_v4();
+        state.clone().set_runner(runner);
+        assert_eq!(state.runner(), Some(runner));
+    }
+
+    #[tokio::test]
+    async fn a_set_identity_replaces_the_detected_one() {
+        let state = AppState::for_tests();
+        let identity = Identity {
+            name: "eu-1".into(),
+            ..Identity::detected()
+        };
+        state.set_identity(identity.clone());
+        assert_eq!(state.identity(), &identity);
+        assert_eq!(state.clone().identity(), &identity);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "set_identity must run before the first identity() call")]
+    async fn an_identity_is_fixed_once_read() {
+        let state = AppState::for_tests();
+        let detected = state.identity().clone();
+        state.set_identity(detected);
+    }
+
+    #[tokio::test]
+    async fn every_clone_shares_one_oidc_client() {
+        let state = AppState::for_tests();
+        let clone = state.clone();
+        assert!(std::ptr::eq(state.oidc(), clone.oidc()));
+    }
+
+    #[tokio::test]
+    async fn every_clone_shares_one_saml_client() {
+        let state = AppState::for_tests();
+        let clone = state.clone();
+        assert!(std::ptr::eq(state.saml(), clone.saml()));
+    }
+
+    #[tokio::test]
+    async fn the_server_trusts_the_production_keyring() {
+        assert_eq!(
+            AppState::for_tests().licenses().keyring(),
+            &Keyring::production()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_installed_keyring_replaces_the_production_one() {
+        let state = AppState::for_tests();
+        let keyring = Keyring::new([]).unwrap();
+        state.install_keyring(keyring.clone());
+
+        assert_eq!(state.licenses().keyring(), &keyring);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_database_with_no_license_loaded_is_community() {
+        let state = AppState::new(test_config(), unreachable_pool(), None);
+        state.disable_mcp();
+
+        assert_eq!(state.license().await, None);
+        assert_eq!(state.edition().await, Edition::Community);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_database_with_no_license_loaded_is_unsettled() {
+        let state = AppState::new(test_config(), unreachable_pool(), None);
+        state.disable_mcp();
+
+        assert_eq!(state.license().await, None);
+        assert!(state.settled_license().await.is_err());
     }
 
     #[tokio::test]
@@ -701,6 +1152,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_test_config_sends_litellm_requests_only_to_loopback() {
+        let host = test_config().litellm_host;
+        let parsed = reqwest::Url::parse(&host).expect("a LiteLLM URL");
+        assert_eq!(
+            parsed.host_str(),
+            Some("127.0.0.1"),
+            "{host} would reach a real LiteLLM from a test"
+        );
+    }
+
     fn create_test_config() -> Config {
         Config {
             host: "localhost".to_string(),
@@ -710,9 +1172,10 @@ mod tests {
             jwt_secret: "test-secret-key-with-at-least-32-chars".to_string(),
             jwt_access_lifetime: 900,
             jwt_refresh_lifetime: 604800,
+            session_lifetime: 2_592_000,
             model_backend: Default::default(),
             agents: test_agents(),
-            litellm_host: "http://localhost:4000".to_string(),
+            litellm_host: UNREACHABLE_LITELLM.to_string(),
             litellm_key: "test-key".to_string(),
             ollama_host: "http://localhost:11434".to_string(),
             gpt4all_models_url: crate::config::DEFAULT_GPT4ALL_MODELS_URL.to_string(),
@@ -729,6 +1192,8 @@ mod tests {
             comfyui: crate::services::comfy::settings::development(),
             source_index: Default::default(),
             evaluation: Default::default(),
+            license_renewal: Default::default(),
+            shutdown: Default::default(),
             monitoring: Default::default(),
             chat: Default::default(),
             train_upload_limit_mb: 512,
@@ -740,6 +1205,10 @@ mod tests {
             connect_urls: Vec::new(),
             mcp_enabled: true,
             mcp_commands: false,
+            trusted_proxies: Default::default(),
+            sso_requests_per_minute: crate::config::DEFAULT_SSO_REQUESTS_PER_MINUTE,
+            saml_permit_wait: TEST_SAML_PERMIT_WAIT,
+            admission_wait: TEST_ADMISSION_WAIT,
         }
     }
 
@@ -882,6 +1351,10 @@ mod tests {
             MAX_CONCURRENT_FRAME_EXTRACT
         );
         assert_eq!(
+            state.saml_semaphore().available_permits(),
+            max_concurrent_saml()
+        );
+        assert_eq!(
             state
                 .master_key()
                 .open_strict(&fixture::seal(
@@ -892,7 +1365,7 @@ mod tests {
                 .expose(),
             "ghp_sealed_by_the_state"
         );
-        let _ = state.rate_limiter();
+        assert_eq!(*state.limiter().config(), RateLimitConfig::default());
         let _ = state.sync_registry();
         let _ = state.pull_registry();
         assert!(state.train_jobs().current().is_none());

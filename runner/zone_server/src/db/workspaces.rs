@@ -1,7 +1,7 @@
 //! Workspace database queries
 
 use chrono::NaiveDateTime;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::DbResult;
@@ -87,7 +87,7 @@ pub async fn get_workspace(pool: &PgPool, id: Uuid) -> DbResult<Option<Workspace
 
 /// Create a new workspace
 pub async fn create_workspace(
-    pool: &PgPool,
+    executor: impl PgExecutor<'_>,
     organization_id: Uuid,
     name: &str,
     slug: &str,
@@ -104,7 +104,7 @@ pub async fn create_workspace(
         slug,
         description
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(WorkspaceRow {
@@ -278,4 +278,19 @@ pub async fn delete_workspace_theme(pool: &PgPool, workspace_id: Uuid) -> DbResu
     .await?;
 
     Ok(result.rows_affected() > 0)
+}
+
+pub async fn lock_owned(
+    connection: &mut PgConnection,
+    organization_id: Uuid,
+    workspace_id: Uuid,
+) -> DbResult<bool> {
+    let owned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspaces WHERE id = $1 AND organization_id = $2 FOR SHARE",
+    )
+    .bind(workspace_id)
+    .bind(organization_id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(owned.is_some())
 }
