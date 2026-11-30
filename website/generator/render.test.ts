@@ -241,6 +241,16 @@ describe('downloads', () => {
     }
   });
 
+  test('offers disk images for Apple silicon and Intel Macs', () => {
+    expect(download).toContain(
+      `href="${latest}Zone-darwin-arm64.dmg">Apple silicon <span class="download-format">.dmg</span>`
+    );
+    expect(download).toContain(
+      `href="${latest}Zone-darwin-x86_64.dmg">Intel <span class="download-format">.dmg</span>`
+    );
+    expect(download).toContain('Open the disk image and drag Zone to the Applications shortcut');
+  });
+
   test('never pins a desktop or CLI download to a version', () => {
     for (const href of download.match(/href="[^"]*\/releases\/[^"]*"/g) ?? []) {
       expect(href).not.toMatch(/\/releases\/(tag|download)\//);
