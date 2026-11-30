@@ -12,9 +12,11 @@ make test-e2e-setup ARGS=chromium
 ```
 
 That is the only step that reaches the network. It installs the workspace's
-packages and the browser builds for this platform into `~/.cache/ms-playwright`,
-which outlives the checkout, so a container that has done it once does not
-repeat it until the pinned Playwright version changes.
+packages from `bun.lock`, as CI does, and the browser builds for this platform
+into Playwright's cache (`~/.cache/ms-playwright` on Linux,
+`~/Library/Caches/ms-playwright` on macOS). The cache outlives the checkout, so
+a machine that has done it once does not repeat it until the pinned Playwright
+version changes.
 
 ## Running
 
@@ -65,5 +67,5 @@ parallel downloads, which clears it; the same flag is worth reaching for on any
 `bun install` here:
 
 ```sh
-bun install --network-concurrency 2
+bun install --frozen-lockfile --network-concurrency 2
 ```
