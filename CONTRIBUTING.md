@@ -538,7 +538,7 @@ gh release create v1.2.3 --draft --verify-tag --title 'Zone 1.2.3' --notes-file 
 gh workflow run release.yml -f tag=v1.2.3
 ```
 
-Skipping `gh release create` is fine: the workflow then drafts the release with generated notes. Never publish the draft by hand. A tag whose release is already published can't be released again, so fix forward with the next version.
+Skipping `gh release create` is fine: the workflow then drafts the release with generated notes. Never publish the draft by hand. Homebrew and APT follow in the **Release Channels** workflow, which also runs on its own (`gh workflow run release-channels.yml -f tag=v1.2.3`) for a release that's already published. A tag whose release is already published can't be released again, so fix forward with the next version.
 
 LTS tags (`vX.Y.Z-lts`) follow [docs/LTS.md](docs/LTS.md) instead.
 
