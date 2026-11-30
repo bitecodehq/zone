@@ -61,7 +61,7 @@ confirmed>`**. A business day is one such day.
   acknowledgement.
 - These are response targets only. There is no guarantee of a fix or a
   resolution time. A fix ships in a new release, or as an LTS backport when it
-  meets [the backport criteria](LTS.md#what-gets-backported-draft-to-be-confirmed).
+  meets [the backport criteria](LTS.md#what-gets-backported).
 - The clock starts when a request arrives with a valid license ID: one we can
   [check](LICENSING.md#checking-a-license-id) is a Team or Enterprise license
   that's active or in its grace period. Quote it every time, with the billing
