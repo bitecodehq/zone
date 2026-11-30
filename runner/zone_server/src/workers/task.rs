@@ -2700,27 +2700,22 @@ async fn attempt_run<'a>(
 
     let outcome = turns.await;
     record_usage(&mut metered).await;
-    record_reported_model(state, run_id, owner, &llm).await;
+    record_answered_model(state, run_id, owner, &llm).await;
     outcome
 }
 
-/// Keep the model the agent says it ran on, now that it has run.
-///
-/// A run that named no model asked the agent to choose one, and the agent's
-/// own report is the only account of what it chose: without this the run
-/// keeps the `auto` it started with and nothing downstream -- the reviewer's
-/// choice, the analytics -- knows what answered. An agent that reports none,
-/// as Codex does when its rollout names none, leaves what the run resolved to
-/// standing.
-async fn record_reported_model(state: &AppState, run: Uuid, owner: Uuid, llm: &LlmClient) {
-    let Some(model) = llm.reported_model() else {
+/// Keep the name the endpoint answered the attempt under, which a proxy
+/// resolves to the model it routed to. An endpoint that names none leaves the
+/// run's analytics on the model it resolved to.
+async fn record_answered_model(state: &AppState, run: Uuid, owner: Uuid, llm: &LlmClient) {
+    let Some(model) = llm.answered_model() else {
         return;
     };
     if !matches!(
-        tasks::record_run_model(state.db(), run, owner, &model).await,
+        tasks::record_answered_model(state.db(), run, owner, &model).await,
         Ok(true)
     ) {
-        tracing::debug!(%run, model, "could not record the model the agent reported running on");
+        tracing::debug!(%run, model, "Could not record the model the endpoint answered under");
     }
 }
 
@@ -10050,7 +10045,8 @@ mod cli_tests {
 
     /// A self-hosted instance: the endpoint answers under the model it
     /// routed the request to, which a proxy resolves from the name the run
-    /// asked for, and the run records what answered.
+    /// asked for. The run records what answered beside what it asked for,
+    /// which the reviewer is still chosen against.
     #[tokio::test]
     async fn a_run_records_the_model_its_endpoint_answered_under() {
         let _execution = EXECUTION.lock().await;
@@ -10076,10 +10072,16 @@ mod cli_tests {
         execute(&state, &fixture).await;
 
         let finished = fixture.finished().await;
-        let model = tasks::run_mode(&fixture.pool, fixture.run)
+        let asked = tasks::run_mode(&fixture.pool, fixture.run)
             .await
             .unwrap()
             .and_then(|mode| mode.model);
+        let answered: Option<String> =
+            sqlx::query_scalar("SELECT answered_model FROM task_runs WHERE id = $1")
+                .bind(fixture.run)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
         fixture.remove().await;
         assert_eq!(
             finished.status, RUN_COMPLETED,
@@ -10087,10 +10089,42 @@ mod cli_tests {
             finished.error_message
         );
         assert_eq!(
-            model.as_deref(),
+            answered.as_deref(),
             Some(ANSWERED_ON),
-            "the run kept {REFUSED_MODEL}, the name it asked the endpoint for"
+            "the run kept only {asked:?}, the name it asked the endpoint for"
         );
+        assert!(
+            asked.is_some_and(|asked| asked != ANSWERED_ON),
+            "what answered replaced the model the reviewer is chosen against"
+        );
+    }
+
+    /// An attempt that moves to another backend runs on what that backend
+    /// resolves, and what the endpoint answered an earlier attempt under is
+    /// not its own.
+    #[tokio::test]
+    async fn a_run_resolved_anew_forgets_what_answered_before() {
+        let fixture = Fixture::new(false).await;
+        let owner = fixture.claim().await;
+        assert!(
+            tasks::record_answered_model(&fixture.pool, fixture.run, owner, ANSWERED_ON)
+                .await
+                .unwrap()
+        );
+        assert!(
+            tasks::record_run_model(&fixture.pool, fixture.run, owner, REFUSED_MODEL)
+                .await
+                .unwrap()
+        );
+
+        let answered: Option<String> =
+            sqlx::query_scalar("SELECT answered_model FROM task_runs WHERE id = $1")
+                .bind(fixture.run)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        fixture.remove().await;
+        assert_eq!(answered, None);
     }
 
     /// Start the fixture's run on `state` under [`Agent::lingering`], wait

@@ -1638,26 +1638,16 @@ fn a_client_reports_only_what_the_agent_it_now_runs_on_reported() {
 }
 
 #[test]
-fn a_client_names_the_model_only_the_backend_it_now_runs_on_reported() {
-    let client = LlmClient::new(LlmConfig::new("http://localhost:4000", "auto", "key"))
-        .with_backend(LlmBackend::cli(AgentKind::Claude, settings()));
-    client
-        .reported
-        .record_model(Reporter::Agent(AgentKind::Claude), "claude-opus-4-5");
-    assert_eq!(client.reported_model().as_deref(), Some("claude-opus-4-5"));
+fn a_client_handed_to_an_agent_names_no_model_the_endpoint_answered_under() {
+    let client = LlmClient::new(LlmConfig::new("http://localhost:4000", "fast", "key"));
+    client.reported.answer("qwen3.8-27b");
+    assert_eq!(client.answered_model().as_deref(), Some("qwen3.8-27b"));
 
-    let handed = client.with_backend(LlmBackend::cli(AgentKind::Codex, settings()));
+    let handed = client.with_backend(LlmBackend::cli(AgentKind::Claude, settings()));
     assert_eq!(
-        handed.reported_model(),
+        handed.answered_model(),
         None,
-        "claude's model was kept as codex's after the turn handed over"
-    );
-
-    let http = handed.with_backend(LlmBackend::Http);
-    assert_eq!(
-        http.reported_model(),
-        None,
-        "an agent's model was kept as the endpoint's"
+        "the endpoint's model was kept as the agent's after the turn handed over"
     );
 }
 
@@ -1680,7 +1670,7 @@ mod endpoint_model {
             .mount(&server)
             .await;
         let client = LlmClient::new(endpoint(&server.uri(), ""));
-        assert_eq!(client.reported_model(), None);
+        assert_eq!(client.answered_model(), None);
         (server, client)
     }
 
@@ -1700,7 +1690,7 @@ mod endpoint_model {
             .expect("an answer");
 
         assert_eq!(answered.model, SERVED);
-        assert_eq!(client.reported_model().as_deref(), Some(SERVED));
+        assert_eq!(client.answered_model().as_deref(), Some(SERVED));
     }
 
     #[tokio::test]
@@ -1723,7 +1713,7 @@ mod endpoint_model {
 
         assert!(failure.is_none(), "{failure:?}");
         assert_eq!(spoken(&delivered), "hi");
-        assert_eq!(client.reported_model().as_deref(), Some(SERVED));
+        assert_eq!(client.answered_model().as_deref(), Some(SERVED));
     }
 
     /// A server that names no model has reported nothing, and the run keeps
@@ -1740,7 +1730,7 @@ mod endpoint_model {
             .await
             .expect("an answer");
 
-        assert_eq!(client.reported_model(), None);
+        assert_eq!(client.answered_model(), None);
     }
 }
 

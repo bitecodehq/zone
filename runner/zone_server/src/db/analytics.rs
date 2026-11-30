@@ -198,7 +198,7 @@ where
             source.id AS source_id,
             source.name AS source_name,
             source.source_type AS source_type,
-            run.model AS model
+            COALESCE(run.answered_model, run.model) AS model
         FROM task_runs run
         JOIN tasks task ON task.id = run.task_id
         "#,
