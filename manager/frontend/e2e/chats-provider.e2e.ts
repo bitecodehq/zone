@@ -4,7 +4,9 @@ import type {
   Chat,
   ChatProviderOffer,
   ChatProviders,
+  CreateChatRequest,
   ReasoningEffort,
+  RecentChat,
   SetChatProviderRequest,
   WorkspaceChatProviders,
 } from '../src/features/chats/types';
@@ -117,9 +119,13 @@ function chat(id: string, title: string, overrides: Partial<Chat> = {}): Chat {
   };
 }
 
-type Captured = { provider: SetChatProviderRequest[]; updates: Array<Partial<Chat>> };
+type Captured = {
+  provider: SetChatProviderRequest[];
+  updates: Array<Partial<Chat>>;
+  created: CreateChatRequest[];
+};
 
-async function mockChats(page: Page): Promise<Captured> {
+async function mockChats(page: Page, workspace: WorkspaceChatProviders): Promise<Captured> {
   const chats = new Map<string, Chat>(
     [
       chat('chat-default', 'Release notes draft'),
@@ -131,7 +137,7 @@ async function mockChats(page: Page): Promise<Captured> {
       chat('chat-unusable', 'Contract summary', { provider: 'anthropic' }),
     ].map((entry) => [entry.id, entry])
   );
-  const captured: Captured = { provider: [], updates: [] };
+  const captured: Captured = { provider: [], updates: [], created: [] };
   const offerOf = (provider: AiProvider) =>
     offers.find((offer) => offer.provider === provider) ?? selfHosted;
   const providersOf = (entry: Chat): ChatProviders => ({
@@ -160,13 +166,27 @@ async function mockChats(page: Page): Promise<Captured> {
     route.fulfill({ json: { models: installed } })
   );
   await routeApi(page, /\/api\/workspaces\/[^/]+\/chat-providers(\?|$)/, (route) =>
-    route.fulfill({ json: workspaceProviders })
+    route.fulfill({ json: workspace })
   );
   await routeApi(page, /\/api\/chats($|\?|\/)/i, async (route) => {
     const request = route.request();
     const [, id, action] =
       new URL(request.url()).pathname.match(/^\/api\/chats(?:\/([^/]+))?(?:\/(.+))?$/) ?? [];
     const entry = id ? chats.get(id) : undefined;
+    if (!id && request.method() === 'POST') {
+      const body = request.postDataJSON() as CreateChatRequest;
+      captured.created.push(body);
+      const created = chat(`chat-new-${captured.created.length}`, body.title, {
+        model_name: body.model_name,
+        provider: body.provider ?? null,
+        provider_model: body.provider_model ?? null,
+        reasoning_effort: body.reasoning_effort ?? 'auto',
+        agent_enabled: body.agent_enabled ?? false,
+      });
+      chats.set(created.id, created);
+      await route.fulfill({ status: 201, json: { chat: withMessages(created) } });
+      return;
+    }
     if (!id) {
       await route.fulfill({ json: { chats: [...chats.values()] } });
       return;
@@ -252,7 +272,8 @@ for (const width of [1280, 1024, 900, 390]) {
       await blockServiceWorker(context);
       await installChatSocketMock(page);
       await mockCommonEndpoints(page);
-      const captured = await mockChats(page);
+      const workspace: WorkspaceChatProviders = { ...workspaceProviders };
+      const captured = await mockChats(page, workspace);
       await page.emulateMedia({ colorScheme: theme });
       await setupAuth(page);
 
@@ -442,69 +463,60 @@ for (const width of [1280, 1024, 900, 390]) {
       await expect(modelName).toBeFocused();
       await shoot('openai-named-model');
 
+      const codexRecent: RecentChat = {
+        model_name: 'auto',
+        provider: 'codex',
+        provider_model: 'gpt-6-sol',
+        reasoning_effort: 'ultra',
+        agent_enabled: true,
+        offline: false,
+        context_tokens: null,
+      };
+      workspace.recent = codexRecent;
       await page.goto('/chats');
       if (width < 768) await expect(page.locator('.chat-item')).toHaveCount(3);
       await page.getByRole('button', { name: 'New chat' }).first().click();
-      const dialog = page.getByRole('dialog');
-      await expect(dialog.getByRole('heading', { name: 'New Chat' })).toBeVisible();
-      const dialogProvider = dialog.getByRole('combobox', { name: 'Provider' });
-      const dialogModel = dialog.getByRole('combobox', { name: 'Select Model' });
-      const dialogReasoning = dialog.getByRole('combobox', { name: 'Reasoning' });
-
-      await expect(dialogProvider).toContainText('Default (Self-Hosted)');
-      await dialogModel.click();
-      expect(await optionLabels(page)).toEqual(['Automatic', 'llama3.2:3b', 'qwen3:8b']);
-      await shoot('new-default');
-      await closeMenu(page);
-
-      await choose(page, dialogProvider, 'Claude Code');
-      await dialogModel.click();
-      expect(await optionLabels(page)).toEqual(['Automatic', 'Sonnet', 'Opus', 'Haiku', 'Fable']);
-      await shoot('new-claude-code');
-      await closeMenu(page);
-      await expect(dialogReasoning).toBeVisible();
-
-      await choose(page, dialogProvider, 'Codex');
-      await dialogModel.click();
-      expect(await optionLabels(page)).toContain('gpt-6-sol');
+      await expect
+        .poll(async () => ({
+          created: captured.created.length,
+          errors: await page.locator('.chats-error').allTextContents(),
+        }))
+        .toEqual({ created: 1, errors: [] });
+      expect(captured.created[0]).toMatchObject({
+        title: 'Chat with gpt-6-sol',
+        model_name: 'auto',
+        provider: 'codex',
+        provider_model: 'gpt-6-sol',
+        reasoning_effort: 'ultra',
+        agent_enabled: true,
+        auto_approve: false,
+      });
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await expect(page.getByRole('heading', { name: 'Chat with gpt-6-sol' })).toBeVisible();
+      await page.getByTestId('chat-settings').click();
+      await expect(providerSelect).toContainText('Codex');
+      await expect(modelSelect).toContainText('gpt-6-sol');
+      await expect(reasoningSelect).toContainText('Ultra');
       await shoot('new-codex');
-      await page.getByRole('option', { name: 'gpt-6-sol', exact: true }).click();
-      await expect(
-        dialog.getByText('Choose Automatic to let Codex pick its own model.')
-      ).toBeVisible();
-      await dialogReasoning.click();
-      expect(await optionLabels(page)).toContain('Ultra');
-      await shoot('new-codex-reasoning');
-      await closeMenu(page);
+      await closeSettings();
 
-      await choose(page, dialogProvider, 'Self-Hosted');
-      await choose(page, dialogModel, 'qwen3:8b');
-      await dialog.getByRole('checkbox', { name: 'Agent mode', exact: true }).check();
-      await expect(
-        dialog.getByRole('checkbox', { name: 'Auto-approve writes and commands', exact: true })
-      ).toBeVisible();
-      await shoot('new-self-hosted-agent');
-
-      await choose(page, dialogProvider, 'OpenAI');
-      await expect(
-        dialog.getByText('AI Settings save no model for OpenAI, so name one it serves.')
-      ).toBeVisible();
-      await expect(dialogModel).toHaveCount(0);
-      const dialogModelName = dialog.getByRole('textbox', { name: 'Model name' });
-      await expect(dialogModelName).toHaveValue('');
-      const createChat = dialog.getByRole('button', { name: 'Create Chat' });
-      await expect(createChat).toBeDisabled();
-      await dialogModelName.fill('   ');
-      await expect(createChat).toBeDisabled();
-      await dialogModelName.fill('my-deployment');
-      await expect(createChat).toBeEnabled();
-      await shoot('new-openai');
-
-      await dialog.getByRole('button', { name: 'Cancel' }).click();
-      await expect(dialog).toHaveCount(0);
+      workspace.recent = { ...codexRecent, provider: 'anthropic', provider_model: null };
+      await page.goto('/chats');
+      if (width < 768) await expect(page.locator('.chat-item')).toHaveCount(4);
       await page.getByRole('button', { name: 'New chat' }).first().click();
-      await expect(dialogProvider).toContainText('Default (Self-Hosted)');
-      await expect(dialogModel).toContainText('Automatic');
+      await expect
+        .poll(async () => ({
+          created: captured.created.length,
+          errors: await page.locator('.chats-error').allTextContents(),
+        }))
+        .toEqual({ created: 2, errors: [] });
+      expect(captured.created[1]).toMatchObject({ title: 'New chat', model_name: 'auto' });
+      expect(captured.created[1]).not.toHaveProperty('provider');
+      await expect(page.getByRole('heading', { name: 'New chat' })).toBeVisible();
+      await page.getByTestId('chat-settings').click();
+      await expect(providerSelect).toHaveText('ProviderDefault');
+      await expect(modelSelect).toContainText('Automatic');
+      await shoot('new-fallback');
     });
   }
 }

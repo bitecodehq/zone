@@ -249,6 +249,42 @@ describe('useModels', () => {
     });
   });
 
+  it('lists the models afresh and returns what it read', async () => {
+    mockGetModels
+      .mockResolvedValueOnce({ models: [{ name: 'llama2', size: 1, modified_at: '' }] })
+      .mockResolvedValueOnce({ models: [{ name: 'mistral', size: 2, modified_at: '' }] });
+
+    const { result } = renderHook(() => useModels('ws-1'));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    let listed: Awaited<ReturnType<typeof result.current.list>> = null;
+    await act(async () => {
+      listed = await result.current.list();
+    });
+
+    expect(listed).toEqual([{ name: 'mistral', size: 2, modified_at: '' }]);
+    expect(result.current.models[0].name).toBe('mistral');
+    expect(mockGetModels).toHaveBeenLastCalledWith('ws-1');
+  });
+
+  it('lists nothing when the models cannot be read', async () => {
+    mockGetModels
+      .mockResolvedValueOnce({ models: [{ name: 'llama2', size: 1, modified_at: '' }] })
+      .mockRejectedValueOnce(new Error('Refused'));
+
+    const { result } = renderHook(() => useModels());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    let listed: Awaited<ReturnType<typeof result.current.list>> = [];
+    await act(async () => {
+      listed = await result.current.list();
+    });
+
+    expect(listed).toBeNull();
+    expect(result.current.models[0].name).toBe('llama2');
+    expect(result.current.error).toBe('Refused');
+  });
+
   it('leaves the session to the auth context when the list is refused', async () => {
     mockGetModels.mockRejectedValueOnce(new ApiError('Failed to fetch models: Unauthorized', 401));
 

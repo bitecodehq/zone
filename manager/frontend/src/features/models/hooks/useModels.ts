@@ -20,28 +20,46 @@ export function useModels(workspaceId?: string) {
   const [providerErrors, setProviderErrors] = useState<ProviderErrors>({});
   const latest = useRef(0);
 
+  const read = useCallback(
+    async (request: number): Promise<InstalledModel[] | null> => {
+      const current = () => request === latest.current;
+      setLoading(true);
+      setError(null);
+
+      try {
+        const response = await modelsApi.getModels(workspaceId);
+        const installed = response.models || [];
+        if (current()) {
+          setModels(installed);
+          setListed(workspaceId);
+          setProviderErrors(response.errors ?? {});
+        }
+        return installed;
+      } catch (err) {
+        if (current()) setError(err instanceof Error ? err.message : 'Failed to fetch models');
+        return null;
+      } finally {
+        if (current()) {
+          setLoading(false);
+        }
+      }
+    },
+    [workspaceId]
+  );
+
+  /** The models read afresh, or null when they could not be read. */
+  const list = useCallback(async (): Promise<InstalledModel[] | null> => {
+    if (authLoading || !isAuthenticated) return null;
+    return read(++latest.current);
+  }, [authLoading, isAuthenticated, read]);
+
   const fetchModels = useCallback(async () => {
     if (authLoading || !isAuthenticated) return;
 
     const request = ++latest.current;
     const current = () => request === latest.current;
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await modelsApi.getModels(workspaceId);
-      if (!current()) return;
-      setModels(response.models || []);
-      setListed(workspaceId);
-      setProviderErrors(response.errors ?? {});
-    } catch (err) {
-      if (!current()) return;
-      setError(err instanceof Error ? err.message : 'Failed to fetch models');
-    } finally {
-      if (current()) {
-        setLoading(false);
-      }
-    }
+    await read(request);
+    if (!current()) return;
 
     try {
       const usage = await modelsApi.getDisk();
@@ -49,7 +67,7 @@ export function useModels(workspaceId?: string) {
     } catch {
       if (current()) setDisk(null);
     }
-  }, [authLoading, isAuthenticated, workspaceId]);
+  }, [authLoading, isAuthenticated, read]);
 
   useEffect(() => {
     fetchModels();
@@ -74,6 +92,7 @@ export function useModels(workspaceId?: string) {
     error,
     providerErrors,
     refresh: fetchModels,
+    list,
     deleteModel,
   };
 }

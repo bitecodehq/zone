@@ -3,6 +3,8 @@ import type {
   Chat,
   ChatProviderOffer,
   ChatProviders,
+  CreateChatRequest,
+  RecentChat,
   WorkspaceChatProviders,
 } from '../src/features/chats/types';
 import {
@@ -46,7 +48,7 @@ import {
   setupAdminAuth,
   setupCommonRoutes,
 } from './layout-fixtures';
-import { blockServiceWorker, routeApi } from './test-utils';
+import { blockServiceWorker, routeApi, WORKSPACE_CHAT_PROVIDERS } from './test-utils';
 
 const INHERITED = SOURCE_LABELS[PolicySource.Organization];
 const OVERRIDDEN = SOURCE_LABELS[PolicySource.Workspace];
@@ -69,7 +71,6 @@ const TIMESTAMP = '2026-11-01T09:00:00Z';
 const HTTP_EFFORTS: ChatProviderOffer['efforts'] = ['off', 'low', 'medium', 'high'];
 const ALLOWED_MODEL = 'qwen3:8b';
 const DENIED_MODEL = 'llama3.2:3b';
-const MODEL_DENIED = denialMessage(PolicyCode.ModelDenied);
 const ANTHROPIC_DENIED = denialMessage(
   PolicyCode.ProviderDenied,
   providerLabel(PolicyProvider.Anthropic)
@@ -483,19 +484,51 @@ test.describe('Chats under an agent policy', () => {
     });
   }
 
-  test('disables a denied model in the new chat dialog, with the reason', async ({ page }) => {
+  test('a new chat repeats an allowed model but never a denied one', async ({ page }) => {
     await openChats(page);
-    await page.goto('/chats');
-    await page.getByRole('button', { name: 'New chat' }).first().click();
-    const dialog = page.getByRole('dialog');
-    await dialog.getByRole('combobox', { name: 'Select Model' }).click();
+    const recent: RecentChat = {
+      model_name: ALLOWED_MODEL,
+      provider: null,
+      provider_model: null,
+      reasoning_effort: 'auto',
+      agent_enabled: false,
+      offline: false,
+      context_tokens: null,
+    };
+    await routeApi(page, WORKSPACE_CHAT_PROVIDERS, (route) =>
+      route.fulfill({ json: { default: selfHosted, providers: offers, recent } })
+    );
+    const created: CreateChatRequest[] = [];
+    await routeApi(page, /\/api\/chats(\?|$)/, (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      created.push(route.request().postDataJSON() as CreateChatRequest);
+      return route.fulfill({
+        status: 201,
+        json: { chat: { ...chat, id: `chat-new-${created.length}`, context: null, messages: [] } },
+      });
+    });
+    const newChat = page.locator('.chats-sidebar-header').getByRole('button', { name: 'New chat' });
 
-    const denied = page.getByRole('option', { name: DENIED_MODEL, exact: true });
-    await expect(denied).toHaveAttribute('data-disabled', '');
-    await expect(denied).toContainText(MODEL_DENIED);
-    await expect(
-      page.getByRole('option', { name: ALLOWED_MODEL, exact: true })
-    ).not.toHaveAttribute('data-disabled');
+    await page.goto('/chats');
+    await newChat.click();
+    await expect
+      .poll(async () => ({
+        created: created.length,
+        errors: await page.locator('.chats-error').allTextContents(),
+      }))
+      .toEqual({ created: 1, errors: [] });
+    expect(created[0]).toMatchObject({ model_name: ALLOWED_MODEL });
+
+    recent.model_name = DENIED_MODEL;
+    await page.goto('/chats');
+    await newChat.click();
+    await expect
+      .poll(async () => ({
+        created: created.length,
+        errors: await page.locator('.chats-error').allTextContents(),
+      }))
+      .toEqual({ created: 2, errors: [] });
+    expect(created[1]).toMatchObject({ title: 'New chat', model_name: 'auto' });
   });
 
   for (const viewport of WIDTHS) {
