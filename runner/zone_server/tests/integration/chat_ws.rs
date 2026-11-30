@@ -3172,7 +3172,7 @@ async fn test_chat_stream_error_saves_partial_reply_before_one_terminal() {
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(format!("data: {chunk}\n\ndata: invalid-json\n\n")),
         )
-        .expect(1)
+        .expect(3)
         .mount(&provider)
         .await;
     let mut config = test_config();
@@ -3224,7 +3224,16 @@ async fn test_chat_stream_error_saves_partial_reply_before_one_terminal() {
         .iter()
         .find(|message| message["id"] == assistant)
         .expect("partial reply must be saved before error terminal");
-    assert_eq!(saved["content"], "partial reply\n\n[Response interrupted]");
+    let content = saved["content"].as_str().expect("saved content");
+    assert!(
+        content.starts_with("partial reply"),
+        "the answer the turn did stream has to survive the failure: {content}"
+    );
+    assert!(
+        content.contains("[Response interrupted: Stream error"),
+        "an interrupted answer has to say what broke, since the error frame does not survive a \
+         reload: {content}"
+    );
     assert_eq!(terminal["content"], saved["content"]);
     assert_eq!(terminal["metadata"], saved["metadata"]);
     assert_eq!(terminal["metadata"]["attachments"][0]["url"], attachment);
@@ -3233,6 +3242,198 @@ async fn test_chat_stream_error_saves_partial_reply_before_one_terminal() {
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn test_chat_stream_error_resumes_the_turn_instead_of_ending_it() {
+    let provider = MockServer::start().await;
+    let half =
+        json!({"choices":[{"index":0,"delta":{"content":"half an answer"},"finish_reason":null}]});
+    let rest =
+        json!({"choices":[{"index":0,"delta":{"content":" and the rest"},"finish_reason":null}]});
+    let done = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {half}\n\ndata: invalid-json\n\n")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&provider)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {rest}\n\ndata: {done}\n\ndata: [DONE]\n\n")),
+        )
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let mut config = test_config();
+    config.litellm_host = provider.uri();
+    let (client, token, chat_id, mut socket) = image_socket(config).await;
+    client
+        .put_json_auth(
+            &format!("/api/chats/{chat_id}"),
+            &json!({"agent_enabled":false}),
+            &token,
+        )
+        .await
+        .assert_status(axum::http::StatusCode::OK);
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"send","content":"Hello"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let mut assistant = Value::Null;
+    let mut said_so = false;
+    let ended = loop {
+        let frame = next_frame(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("a resumed turn still ends");
+        match frame["type"].as_str() {
+            Some("message_start") => assistant = frame["message_id"].clone(),
+            Some("status") => {
+                said_so |= frame["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("picking the answer up"));
+            }
+            Some("message_end") => break frame,
+            Some("cancelled" | "error") => {
+                panic!("a stream that broke once must not end the turn: {frame}")
+            }
+            _ => {}
+        }
+    };
+    assert!(
+        said_so,
+        "the reader has to be told the turn is waiting rather than left watching nothing"
+    );
+    assert!(
+        ended["error"].is_null(),
+        "a turn that resumed and finished is no failure: {ended}"
+    );
+    let reloaded = client
+        .get_auth(&format!("/api/chats/{chat_id}"), &token)
+        .await
+        .json_value();
+    let saved = reloaded["chat"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == assistant)
+        .expect("the resumed answer is saved")
+        .clone();
+    let content = saved["content"].as_str().expect("saved content");
+    assert!(
+        content.starts_with("half an answer"),
+        "what the broken stream had already written has to be kept: {content}"
+    );
+    assert!(
+        content.contains("and the rest"),
+        "the resumed round's answer has to be kept with it: {content}"
+    );
+    assert!(
+        !content.contains("[Response interrupted"),
+        "a turn that finished must not be marked as interrupted: {content}"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_stream_error_does_not_resume_a_turn_whose_lease_was_taken() {
+    let provider = MockServer::start().await;
+    let half =
+        json!({"choices":[{"index":0,"delta":{"content":"half an answer"},"finish_reason":null}]});
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {half}\n\ndata: invalid-json\n\n")),
+        )
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let mut config = test_config();
+    config.litellm_host = provider.uri();
+    let pool = create_test_pool().await;
+    let (client, token, chat_id, mut socket) = image_socket_with_pool(config, pool.clone()).await;
+    client
+        .put_json_auth(
+            &format!("/api/chats/{chat_id}"),
+            &json!({"agent_enabled":false}),
+            &token,
+        )
+        .await
+        .assert_status(axum::http::StatusCode::OK);
+    let chat = uuid::Uuid::parse_str(&chat_id).unwrap();
+    let workspace: uuid::Uuid = sqlx::query_scalar("SELECT workspace_id FROM chats WHERE id = $1")
+        .bind(chat)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"send","content":"Hello"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let frame = next_frame(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("the turn tells the reader it is resuming");
+        if frame["type"] == "status"
+            && frame["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("picking the answer up"))
+        {
+            break;
+        }
+        assert_ne!(frame["type"], "message_end", "{frame}");
+    }
+    sqlx::query(
+        "UPDATE chat_leases SET expires_at = clock_timestamp() - interval '1 second' WHERE chat_id = $1",
+    )
+    .bind(chat)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = zone_server::db::context::Store::new(pool.clone(), chat, Some(workspace))
+        .claiming(zone_server::db::fleet::claimant::Claimant::UNENFORCED);
+    let replacement = store
+        .acquire(uuid::Uuid::new_v4(), Duration::from_secs(30))
+        .await
+        .expect("the test takes the chat's lease while the turn waits to resume");
+
+    let terminal = loop {
+        let frame = next_frame(&mut socket, Duration::from_secs(10))
+            .await
+            .expect("a turn whose lease was taken still ends");
+        match frame["type"].as_str() {
+            Some("error" | "cancelled") => break frame,
+            Some("message_end") if !frame["error"].is_null() => break frame,
+            Some("message_end") => {
+                panic!("a fenced turn must not finish as if it held the chat: {frame}")
+            }
+            _ => {}
+        }
+    };
+    let said = terminal["message"]
+        .as_str()
+        .or_else(|| terminal["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        said.contains("ownership"),
+        "the reader is told the chat moved, not that the model failed: {terminal}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    provider.verify().await;
+    store.release(&replacement).await.unwrap();
 }
 
 #[tokio::test]
