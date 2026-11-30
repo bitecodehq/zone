@@ -95,6 +95,7 @@ const secondWorkspace = { id: 'ws-2', name: 'Second Workspace', organization_id:
 
 let currentWorkspace = firstWorkspace;
 let modelsError: string | null = null;
+let modelsLoading = false;
 let installed = [toolModel];
 let workspaceProviders: WorkspaceChatProviders | null = null;
 let creation: Response;
@@ -105,7 +106,7 @@ Element.prototype.scrollIntoView = mock();
 mock.module('../../models', () => ({
   useModels: () => ({
     models: installed,
-    loading: false,
+    loading: modelsLoading,
     error: modelsError,
     refresh: mock(),
     deleteModel: mock(),
@@ -220,6 +221,7 @@ describe('ChatsPage new chat', () => {
   beforeEach(() => {
     currentWorkspace = firstWorkspace;
     modelsError = null;
+    modelsLoading = false;
     installed = [toolModel];
     workspaceProviders = null;
     projects = [];
@@ -260,6 +262,31 @@ describe('ChatsPage new chat', () => {
       auto_approve: false,
       offline: true,
     });
+  });
+
+  it('waits for the installed models before repeating a local model', async () => {
+    modelsLoading = true;
+    installed = [];
+    workspaceProviders = {
+      default: selfHosted,
+      providers: offers,
+      recent: {
+        ...recentCodex,
+        provider: null,
+        provider_model: null,
+        model_name: 'llama3.2',
+        offline: false,
+      },
+    };
+    const { rerender } = render(page());
+    const buttons = await screen.findAllByRole('button', { name: 'New chat' });
+    for (const button of buttons) expect(button).toBeDisabled();
+
+    modelsLoading = false;
+    installed = [toolModel];
+    rerender(page());
+
+    expect(await created()).toMatchObject({ model_name: 'llama3.2', title: 'Chat with llama3.2' });
   });
 
   it('reads the settings again on every click rather than only on mount', async () => {

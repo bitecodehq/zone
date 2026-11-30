@@ -149,7 +149,7 @@ const failure = (prefix: string, error: unknown): string =>
 export default function ChatsPage() {
   const { isAuthenticated, user } = useAuth();
   const { currentWorkspace } = useWorkspace();
-  const { models } = useModels(currentWorkspace?.id);
+  const { models, loading: modelsLoading } = useModels(currentWorkspace?.id);
   const {
     providers: workspaceProviders,
     error: workspaceProvidersError,
@@ -161,6 +161,7 @@ export default function ChatsPage() {
   const [selectedChatId, setSelectedChatId] = useState<string | null>(() => searchParams.get('id'));
   const linkedMessageId = searchParams.get('message');
   const [creating, setCreating] = useState(false);
+  const startable = !creating && !modelsLoading;
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
@@ -582,7 +583,7 @@ export default function ChatsPage() {
   };
 
   const handleNewChat = async () => {
-    if (creating) return;
+    if (!startable) return;
     if (!isAuthenticated) {
       setOperationError('You must be logged in to create a chat');
       return;
@@ -1133,7 +1134,7 @@ export default function ChatsPage() {
             onClick={() => {
               void handleNewChat();
             }}
-            disabled={creating}
+            disabled={!startable}
           >
             <PlusIcon />
           </button>
@@ -1298,7 +1299,7 @@ export default function ChatsPage() {
             action={
               !showArchived ? (
                 <Button
-                  disabled={creating}
+                  disabled={!startable}
                   onClick={() => {
                     void handleNewChat();
                   }}
@@ -2115,7 +2116,7 @@ export default function ChatsPage() {
               action={
                 <Button
                   variant="primary"
-                  disabled={creating}
+                  disabled={!startable}
                   onClick={() => {
                     void handleNewChat();
                   }}
