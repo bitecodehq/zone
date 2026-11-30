@@ -1,5 +1,15 @@
 import type { Page } from '@playwright/test';
 import type { Overview } from '../src/features/analytics/types';
+import {
+  COMMUNITY_ORGANIZATION_LABELS,
+  COMMUNITY_WORKSPACE_LABELS,
+} from '../src/features/enterprise/fleet/fixtures';
+import {
+  COMMUNITY_ORGANIZATION,
+  COMMUNITY_WORKSPACE,
+} from '../src/features/enterprise/policy/fixtures';
+import { Edition, LicenseStatus } from '../src/features/enterprise/schemas';
+import type { LicenseResponse } from '../src/features/enterprise/types';
 import type { SourceStatus } from '../src/features/github/sourceStatus';
 import type { PullRequest } from '../src/features/pull-requests/types';
 import type {
@@ -9,6 +19,7 @@ import type {
   ReleasesResponse,
   SourceOptions,
 } from '../src/features/releases/types';
+import type { SettingsAccess } from '../src/features/settings/navigation/sections';
 import type { AiSettings, WorkspaceAiSettings } from '../src/features/settings/workspace/types';
 import {
   wireCommits,
@@ -27,6 +38,16 @@ const mockOrganization = {
   is_active: true,
   created_at: '2024-01-01T00:00:00Z',
   updated_at: '2024-01-01T00:00:00Z',
+};
+
+const communityLicense: LicenseResponse = {
+  edition: Edition.Community,
+  status: LicenseStatus.Community,
+  license: null,
+  seats: { used: 1, licensed: null, over: false },
+  members: { active: 1, cap: 3, over: false },
+  unverified: null,
+  renewal: null,
 };
 
 const mockWorkspace = {
@@ -63,6 +84,14 @@ const mockAiSettings: AiSettings = {
 
 const workspaceAiSettingsPath = /\/workspaces\/[^/]+\/settings\/ai$/;
 
+const ORGANIZATION_AGENT_POLICY = /^\/api\/organizations\/[^/]+\/agent-policy$/;
+
+const WORKSPACE_AGENT_POLICY = /^\/api\/organizations\/[^/]+\/workspaces\/[^/]+\/agent-policy$/;
+
+const ORGANIZATION_RUNNER_LABELS = /^\/api\/organizations\/[^/]+\/runner-labels$/;
+
+const WORKSPACE_RUNNER_LABELS = /^\/api\/organizations\/[^/]+\/workspaces\/[^/]+\/runner-labels$/;
+
 export function workspaceAiSettingsResponse(
   settings: AiSettings = mockAiSettings
 ): WorkspaceAiSettings {
@@ -82,12 +111,24 @@ export function aiSettingsResponse(
   return workspaceAiSettingsPath.test(path) ? workspaceAiSettingsResponse(settings) : settings;
 }
 
+const adminRole = 'admin';
+
+export const adminSettingsAccess: SettingsAccess = {
+  organization: true,
+  organizationRole: adminRole,
+  workspace: true,
+  workspaceRole: adminRole,
+  installsModels: true,
+  readsSources: true,
+  administersServer: mockAdminUser.is_admin,
+};
+
 const mockMembers = [
   {
     user_id: mockAdminUser.id,
     email: 'admin@example.com',
     display_name: 'Admin User',
-    role: 'admin',
+    role: adminRole,
   },
   {
     user_id: 'user-2',
@@ -1154,7 +1195,11 @@ export async function routeWorkspaceRole(page: Page, role: string): Promise<void
   );
 }
 
-export async function setupAdminAuth(page: Page, withheld: readonly string[] = []) {
+export async function setupAdminAuth(
+  page: Page,
+  withheld: readonly string[] = [],
+  now: Date = new Date()
+) {
   const fullAdminPermissions = [
     ...adminPermissions,
     'organizations:read',
@@ -1170,7 +1215,7 @@ export async function setupAdminAuth(page: Page, withheld: readonly string[] = [
     email: mockAdminUser.email,
     roles: ['admin', 'user'],
     permissions: fullAdminPermissions,
-    exp: Math.floor(Date.now() / 1000) + 3600,
+    exp: Math.floor(now.getTime() / 1000) + 3600,
   });
 
   await page.evaluate(
@@ -1225,6 +1270,10 @@ export async function setupCommonRoutes(page: Page, populated = false): Promise<
     } else if (path.endsWith('/members')) body = { members: populated ? mockMembers : [] };
     else if (path.endsWith('/devices')) body = { devices: [] };
     else if (path.endsWith('/device-policy')) body = { mode: 'open' };
+    else if (ORGANIZATION_AGENT_POLICY.test(path)) body = COMMUNITY_ORGANIZATION;
+    else if (WORKSPACE_AGENT_POLICY.test(path)) body = COMMUNITY_WORKSPACE;
+    else if (ORGANIZATION_RUNNER_LABELS.test(path)) body = COMMUNITY_ORGANIZATION_LABELS;
+    else if (WORKSPACE_RUNNER_LABELS.test(path)) body = COMMUNITY_WORKSPACE_LABELS;
     else if (/\/settings\/ai(?:\/effective)?$/.test(path)) body = aiSettingsResponse(path);
     else if (path === '/api/organizations') body = { organizations: [mockOrganization] };
     else if (/\/organizations\/[^/]+\/workspaces$/.test(path))
@@ -1280,6 +1329,7 @@ export async function setupCommonRoutes(page: Page, populated = false): Promise<
     else if (path === '/api/knowledge') body = { entries: populated ? mockKnowledge : [] };
     else if (path === '/api/auth/sessions') body = { sessions: populated ? mockSessions : [] };
     else if (path === '/api/context/search') body = { results: [], total: 0 };
+    else if (path === '/api/license') body = communityLicense;
     else {
       await route.fallback();
       return;

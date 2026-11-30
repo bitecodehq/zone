@@ -26,7 +26,9 @@ use axum::extract::Request;
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{
+    Gauge, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 
 const HTTP_REQUESTS_TOTAL: &str = "http_requests_total";
@@ -51,20 +53,13 @@ const WS_CHAT_ACTIVE: &str = "zone_ws_chat_connections_active";
 
 const CITATION_MARKERS: &str = "zone_chat_citation_markers_total";
 
-/// Tokens a chat turn was billed, by model and by whether they were prompt or
-/// completion. Deliberately carries no chat label: one series per chat would
-/// grow without bound, and per-chat totals live in `chat_token_usage` where a
-/// query can group them. Prometheus answers "is the fleet getting cheaper",
-/// the table answers "which chat cost that".
+/// No chat label: one series per chat would grow without bound.
 const CHAT_TOKENS: &str = "zone_chat_tokens_total";
 pub const TOKENS_PROMPT: &str = "prompt";
 pub const TOKENS_COMPLETION: &str = "completion";
 const CHAT_TURN_TOKENS: &str = "zone_chat_turn_tokens";
 const CHAT_TURN_ROUNDS: &str = "zone_chat_turn_rounds";
 const CHAT_TURN_TOOL_CALLS: &str = "zone_chat_turn_tool_calls";
-/// Where a turn's final context went, by category. This is the series a
-/// token-reduction experiment is read from: cutting the system prompt should
-/// move `instructions` and nothing else.
 const CHAT_CONTEXT_TOKENS: &str = "zone_chat_context_tokens";
 pub const MARKER_RESOLVED: &str = "resolved";
 pub const MARKER_UNRESOLVED: &str = "unresolved";
@@ -93,6 +88,7 @@ const AGENT_FAILURES: &str = "zone_agent_failures";
 const AGENT_COMPLETION_SECONDS: &str = "zone_agent_completion_seconds";
 const AGENT_REGRESSIONS: &str = "zone_agent_regression_checks_total";
 const REPORT_DELIVERIES: &str = "zone_report_deliveries_total";
+const CLUSTER_BUS_CONNECTED: &str = "zone_cluster_bus_connected";
 
 const HTTP_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
@@ -165,9 +161,12 @@ fn handle() -> PrometheusHandle {
             );
             describe_counter!(
                 CHAT_TOKENS,
-                "Tokens chat turns were billed, by model and prompt/completion"
+                "Tokens chat turns spent, by model and prompt/completion"
             );
-            describe_histogram!(CHAT_TURN_TOKENS, "Tokens one chat turn was billed in all");
+            describe_histogram!(
+                CHAT_TURN_TOKENS,
+                "Tokens one chat turn spent in all, by the model it ended on"
+            );
             describe_histogram!(CHAT_TURN_ROUNDS, "Model rounds one chat turn took");
             describe_histogram!(CHAT_TURN_TOOL_CALLS, "Tool calls one chat turn made");
             describe_histogram!(
@@ -209,6 +208,10 @@ fn handle() -> PrometheusHandle {
             describe_counter!(
                 REPORT_DELIVERIES,
                 "Scheduled report deliveries by channel and outcome"
+            );
+            describe_gauge!(
+                CLUSTER_BUS_CONNECTED,
+                "1 while the cluster bus is subscribed on Valkey, 0 while it is disconnected or on the in-process loopback"
             );
             describe_gauge!(
                 PROCESS_RSS,
@@ -391,6 +394,12 @@ pub fn record_regression(checker: &'static str, verdict: &'static str) {
 pub fn record_report_delivery(channel: &str, status: &'static str) {
     init();
     counter!(REPORT_DELIVERIES, "channel" => channel.to_string(), "status" => status).increment(1);
+}
+
+/// The gauge the cluster bus reports its Valkey subscription on.
+pub fn cluster_bus_connected() -> Gauge {
+    init();
+    gauge!(CLUSTER_BUS_CONNECTED)
 }
 
 fn process_rss_bytes() -> Option<u64> {
@@ -613,35 +622,34 @@ pub fn record_citation_markers(status: &'static str, count: usize) {
     counter!(CITATION_MARKERS, "status" => status).increment(count as u64);
 }
 
-/// What a provider said one turn cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BilledTokens {
     pub prompt: u64,
     pub completion: u64,
-    /// What was billed in all, which can exceed the other two together once
-    /// cache writes and reads are counted, so it is carried rather than summed.
-    pub total: u64,
 }
 
-/// Record what one finished chat turn cost.
-///
-/// `billed` is the provider's own figure and is absent when it reported none,
-/// which several coding-agent backends do. Those turns still count their
-/// rounds and tool calls, because both are observed by zone and both drive the
-/// bill, but they contribute nothing to the token counters: a zero there would
-/// read as a free turn rather than an unreported one.
-pub fn record_chat_turn(model: &str, billed: Option<BilledTokens>, rounds: u64, tool_calls: u64) {
+/// `total` is the provider's own figure for the whole turn, which can exceed
+/// prompt and completion together once cache writes and reads are counted.
+pub fn record_chat_turn(model: &str, total: Option<u64>, rounds: u64, tool_calls: u64) {
     init();
     histogram!(CHAT_TURN_ROUNDS).record(rounds as f64);
     histogram!(CHAT_TURN_TOOL_CALLS).record(tool_calls as f64);
-    let Some(billed) = billed else {
-        return;
-    };
+    if let Some(total) = total {
+        histogram!(CHAT_TURN_TOKENS, "model" => model.to_string()).record(total as f64);
+    }
+}
+
+pub fn record_chat_tokens(model: &str, tokens: BilledTokens) {
+    init();
     counter!(CHAT_TOKENS, "model" => model.to_string(), "kind" => TOKENS_PROMPT)
-        .increment(billed.prompt);
+        .increment(tokens.prompt);
     counter!(CHAT_TOKENS, "model" => model.to_string(), "kind" => TOKENS_COMPLETION)
-        .increment(billed.completion);
-    histogram!(CHAT_TURN_TOKENS, "model" => model.to_string()).record(billed.total as f64);
+        .increment(tokens.completion);
+}
+
+#[cfg(test)]
+pub(crate) fn rendered() -> String {
+    handle().render()
 }
 
 /// Record where one turn's final context went, a category at a time.
@@ -741,7 +749,10 @@ fn is_dynamic_segment(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchObs, normalize_path, record_embedding, record_searxng};
+    use super::{
+        SearchObs, cluster_bus_connected, normalize_path, record_embedding, record_searxng,
+        rendered,
+    };
     use abnegate_search::Outcome;
     use std::time::Duration;
 
@@ -768,6 +779,18 @@ mod tests {
             "/api/organizations/{id}/audit-logs"
         );
         assert_eq!(normalize_path("/api/chats/42"), "/api/chats/{id}");
+    }
+
+    #[test]
+    fn the_cluster_bus_gauge_renders_in_scrape() {
+        cluster_bus_connected().set(1.0);
+
+        let body = rendered();
+        assert!(
+            body.contains("# TYPE zone_cluster_bus_connected gauge"),
+            "{body}"
+        );
+        assert!(body.contains("zone_cluster_bus_connected 1"), "{body}");
     }
 
     #[test]

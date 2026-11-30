@@ -22,6 +22,7 @@ import {
   AuthenticatedImage,
   AuthenticatedVideo,
   AutomationBadge,
+  ChatError,
   ChatMenu,
   ChatPanel,
   ChatSources,
@@ -236,6 +237,7 @@ export default function ChatsPage() {
     contextError,
     previewing,
     error: chatError,
+    denial: chatDenial,
     streaming,
     status: chatStatus,
     generationStarted,
@@ -1853,11 +1855,7 @@ export default function ChatsPage() {
                       );
                     })
                   )}
-                  {chatError ? (
-                    <div className="chats-error" role="alert">
-                      {chatError}
-                    </div>
-                  ) : null}
+                  {chatError ? <ChatError message={chatError} denial={chatDenial} /> : null}
                   {streaming || chatStatus ? (
                     <Generation
                       key={selectedChatId}
@@ -2075,7 +2073,7 @@ export default function ChatsPage() {
                       error={contextError}
                       previewing={previewing}
                       capacity={meterCapacity}
-                      spend={spend.usage?.totals ?? null}
+                      spend={spend}
                     />
                   </div>
                 </div>

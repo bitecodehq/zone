@@ -18,7 +18,7 @@ use abnegate_agent::chat::{self, Capacity, History, NewEntry, ReplayMessage};
 use abnegate_agent::context::{
     self, ContextSource, ContextUsage, Coverage, Entry, Policy, Summary,
 };
-use abnegate_llm::{Message, ReasoningEffort, Role};
+use abnegate_llm::{Message, ReasoningEffort, Role, Usage};
 use abnegate_search::SearchContext;
 use base64::Engine;
 use serde_json::Value;
@@ -42,6 +42,7 @@ use crate::services::chat::driver::Driver;
 use crate::services::chat::handover::Handover;
 use crate::services::completion_tokens::merge_stops;
 use crate::services::endpoint::Endpoint;
+use crate::services::fleet;
 use crate::services::mcp_servers::load;
 use crate::services::mcp_servers::status::Status;
 use crate::services::project_directory::{self, Start};
@@ -145,6 +146,10 @@ pub struct RunContext {
     /// filled, its own prompt and tools included, which zone's estimate of
     /// what it sends leaves out.
     pub reported: Option<u64>,
+    /// The round in flight's latest usage the run has not yet yielded as
+    /// `AgentEvent::Usage`. A consumer that drops the run mid-round takes it
+    /// from here, so the round is still counted, and counted once.
+    pub pending_usage: Option<Usage>,
 }
 
 impl RunContext {
@@ -170,6 +175,7 @@ impl RunContext {
             artifacts: None,
             vision: true,
             reported: None,
+            pending_usage: None,
         }
     }
 
@@ -389,10 +395,14 @@ pub async fn build(
         },
     };
     let catalog = async {
-        let tools = if matches!(mode, Mode::Generation(_)) && chat.agent_enabled {
-            ChatTools::build(scope).await
-        } else {
-            ChatTools::preview(scope).await
+        let tools = match &mode {
+            Mode::Generation(generation) if chat.agent_enabled => {
+                ChatTools::build_with(scope, generation.policy.clone()).await
+            }
+            Mode::Generation(generation) => {
+                ChatTools::preview_with(scope, generation.policy.clone()).await
+            }
+            Mode::Preview => ChatTools::preview(scope).await,
         };
         tools.starting_in(directory).await
     };
@@ -577,6 +587,7 @@ pub async fn build(
         )),
         vision: sees_images(&chat.model_name, capacity.vision),
         reported,
+        pending_usage: None,
     };
     context.search(&SearchContext::new(&state.config().web_search));
     let sent = agentic.then(|| tools.definitions());
@@ -942,7 +953,8 @@ impl Session {
         workspace: Uuid,
         turn: Uuid,
     ) -> Result<Self, Error> {
-        let store = Store::new(state.db().clone(), chat, Some(workspace));
+        let claimant = fleet::claimant(state).await;
+        let store = Store::new(state.db().clone(), chat, Some(workspace)).claiming(claimant);
         let lease = store.acquire(turn, LEASE_LIFETIME).await?;
         let guard = store.keep_alive(lease.clone(), LEASE_LIFETIME)?;
         Ok(Self {
@@ -2205,7 +2217,7 @@ mod tests {
         use sqlx::PgPool;
         use zone_context::embeddings::providers::PROVIDER_SELF_HOSTED;
 
-        const GATEWAY: &str = "http://127.0.0.1:9";
+        const GATEWAY: &str = "http://127.0.0.1:7";
         let pool = PgPool::connect(
             &std::env::var("TEST_DATABASE_URL").expect("disposable TEST_DATABASE_URL"),
         )
