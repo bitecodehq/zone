@@ -1,34 +1,54 @@
 #!/usr/bin/env bash
 # Decide whether a platform's release job can publish.
-# Usage: mobile-readiness.sh <platform> <publish> <secret name>...
+# Usage: mobile-readiness.sh <platform> <publish> <secret name>... [-- <shared secret name>...]
 # Each named variable holds "true" when that secret is set, never the secret itself.
+# Shared secrets also serve other jobs, so they alone never make a platform configured.
 # Prints ready=true or ready=false; a partly configured platform fails.
 set -euo pipefail
 
-if [[ $# -lt 3 ]]; then
-  echo "usage: mobile-readiness.sh <platform> <publish> <secret name>..." >&2
+usage() {
+  echo "usage: mobile-readiness.sh <platform> <publish> <secret name>... [-- <shared secret name>...]" >&2
   exit 2
-fi
+}
+
+[[ $# -ge 3 ]] || usage
 
 platform=$1
 publish=$2
 shift 2
+
+own=()
+shared=()
+while [[ $# -gt 0 && $1 != -- ]]; do
+  own+=("$1")
+  shift
+done
+if [[ $# -gt 0 ]]; then
+  shift
+  shared=("$@")
+fi
+[[ ${#own[@]} -gt 0 ]] || usage
 
 if [[ $publish != true ]]; then
   echo "ready=true"
   exit 0
 fi
 
-missing=()
-for name in "$@"; do
-  [[ ${!name:-} == true ]] || missing+=("$name")
+configured=false
+for name in "${own[@]}"; do
+  [[ ${!name:-} == true ]] && configured=true
 done
 
-if [[ ${#missing[@]} -eq $# ]]; then
+if [[ $configured != true ]]; then
   echo "::warning title=$platform release skipped::no $platform signing secrets are configured" >&2
   echo "ready=false"
   exit 0
 fi
+
+missing=()
+for name in "${own[@]}" ${shared[@]+"${shared[@]}"}; do
+  [[ ${!name:-} == true ]] || missing+=("$name")
+done
 
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "::error title=$platform publishing secrets incomplete::missing: ${missing[*]}" >&2

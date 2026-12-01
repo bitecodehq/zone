@@ -51,8 +51,22 @@ if env FIRST=true SECOND=secret-value bash "$script" Android true FIRST SECOND >
   fail "a variable holding anything but true counted as set"
 fi
 
+expect "shared secrets alone leave a platform unconfigured" "ready=false" \
+  env OWN=false SHARED=true bash "$script" iOS true OWN -- SHARED
+
+expect "a platform with its own and shared secrets is ready" "ready=true" \
+  env OWN=true SHARED=true bash "$script" iOS true OWN -- SHARED
+
+error=$(env OWN=true SHARED=false bash "$script" iOS true OWN -- SHARED 2>&1 >/dev/null || true)
+[[ $error == *"::error title=iOS publishing secrets incomplete"*"SHARED"* ]] ||
+  fail "a configured platform missing a shared secret was not refused: $error"
+
 if bash "$script" Android true > /dev/null 2>&1; then
   fail "no secret names was accepted"
+fi
+
+if bash "$script" Android true -- SHARED > /dev/null 2>&1; then
+  fail "only shared secret names was accepted"
 fi
 
 if [[ $failures -gt 0 ]]; then
