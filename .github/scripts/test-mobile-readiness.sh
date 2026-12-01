@@ -34,7 +34,7 @@ expect "a release with unset variables is skipped, not failed" "ready=false" \
   env -u FIRST -u SECOND bash "$script" Android true FIRST SECOND
 
 warning=$(env FIRST=false SECOND=false bash "$script" iOS true FIRST SECOND 2>&1 >/dev/null)
-[[ $warning == *"::warning title=iOS release skipped"* ]] ||
+[[ $warning == "::warning title=iOS release skipped::iOS publishing is not configured" ]] ||
   fail "a skipped release did not warn: $warning"
 
 if env FIRST=true SECOND=false bash "$script" Android true FIRST SECOND > /dev/null 2>&1; then
@@ -53,6 +53,9 @@ fi
 
 expect "shared secrets alone leave a platform unconfigured" "ready=false" \
   env OWN=false SHARED=true bash "$script" iOS true OWN -- SHARED
+
+expect "an opt-in left off skips the platform even when every shared setting is set" "ready=false" \
+  env OPT_IN=false FIRST=true SECOND=true THIRD=true bash "$script" iOS true OPT_IN -- FIRST SECOND THIRD
 
 expect "a platform with its own and shared secrets is ready" "ready=true" \
   env OWN=true SHARED=true bash "$script" iOS true OWN -- SHARED

@@ -49,10 +49,10 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
       GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON != '' }}
-      APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM != '' }}
-      IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE != '' }}
-      IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD != '' }}
-      IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION != '' }}
+      ZONE_IOS_PUBLISH: ${{ vars.ZONE_IOS_PUBLISH == 'true' }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD != '' }}
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID != '' }}
+      ZONE_SIGNING_ROLE: ${{ vars.ZONE_SIGNING_ROLE != '' }}
       APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID != '' }}
       APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID != '' }}
       APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY != '' }}
@@ -66,7 +66,7 @@ jobs:
         run: .github/scripts/mobile-readiness.sh Android "$PUBLISH" ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD GOOGLE_PLAY_SERVICE_ACCOUNT_JSON >> "$GITHUB_OUTPUT"
       - name: iOS
         id: ios
-        run: .github/scripts/mobile-readiness.sh iOS "$PUBLISH" APPLE_DEVELOPMENT_TEAM IOS_CERTIFICATE IOS_CERTIFICATE_PASSWORD IOS_MOBILE_PROVISION -- APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID APP_STORE_CONNECT_API_KEY >> "$GITHUB_OUTPUT"
+        run: .github/scripts/mobile-readiness.sh iOS "$PUBLISH" ZONE_IOS_PUBLISH -- MATCH_PASSWORD APPLE_TEAM_ID ZONE_SIGNING_ROLE APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID APP_STORE_CONNECT_API_KEY >> "$GITHUB_OUTPUT"
 
   android:
     name: Android
@@ -111,7 +111,7 @@ jobs:
           ruby-version: '4.0'
           bundler-cache: true
       - name: Test release scripts
-        run: ruby fastlane/test/release_version_code_test.rb
+        run: for test in fastlane/test/*_test.rb; do bundle exec ruby "$test"; done
       - name: Generate Android project
         run: |
           echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
@@ -205,6 +205,7 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write
+      id-token: write
     env:
       CI: true
     steps:
@@ -237,7 +238,7 @@ jobs:
           bundler-cache: true
       - name: Generate iOS project
         env:
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+          APPLE_DEVELOPMENT_TEAM: ${{ vars.APPLE_TEAM_ID }}
         run: |
           if [[ -z $APPLE_DEVELOPMENT_TEAM ]]; then
             APPLE_DEVELOPMENT_TEAM=0000000000
@@ -252,20 +253,29 @@ jobs:
         env:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           bundle exec fastlane ios build_number \
             version:"$VERSION" \
             config:"$RUNNER_TEMP/ios.json"
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        if: inputs.publish
+        with:
+          role-to-assume: ${{ vars.ZONE_SIGNING_ROLE }}
+          aws-region: ap-southeast-2
+      - name: Install App Store certificate
+        if: inputs.publish
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ZONE_SIGNING_BUCKET: ${{ vars.ZONE_SIGNING_BUCKET }}
+        run: bundle exec fastlane ios signing keychain:"$RUNNER_TEMP/signing.keychain-db"
       - name: Build IPA
         if: inputs.publish
         working-directory: runner/zone_desktop
         env:
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
-          IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
-          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-          IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION }}
+          APPLE_DEVELOPMENT_TEAM: ${{ vars.APPLE_TEAM_ID }}
         run: |
           bunx --bun @tauri-apps/cli@2 ios build \
             --export-method app-store-connect \
@@ -310,6 +320,9 @@ jobs:
         env:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           VERSION: ${{ steps.version.outputs.version }}
         run: bundle exec fastlane ios upload ipa:"dist/Zone-${VERSION}-ios.ipa"
+      - name: Clean up signing
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
