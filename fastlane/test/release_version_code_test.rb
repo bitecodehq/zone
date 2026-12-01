@@ -1,26 +1,9 @@
 # frozen_string_literal: true
 
 require_relative '../release_version_code'
+require_relative 'assertions'
 
-def assert_equal(expected, actual)
-  return if expected == actual
-
-  raise "Expected #{expected.inspect}, got #{actual.inspect}"
-end
-
-def assert_nil(actual)
-  return if actual.nil?
-
-  raise "Expected nil, got #{actual.inspect}"
-end
-
-def assert_raises(error)
-  yield
-rescue error
-  nil
-else
-  raise "Expected #{error}"
-end
+include Assertions
 
 assert_equal '1.2.3', ReleaseVersion.marketing('v1.2.3-rc.1')
 assert_equal 1_002_003, ReleaseVersion.code('1.2.3+build.4')

@@ -1,0 +1,7 @@
+# frozen_string_literal: true
+
+class AppStoreConnect
+  KEY_ID = 'APP_STORE_CONNECT_API_KEY_ID'
+  ISSUER_ID = 'APP_STORE_CONNECT_API_ISSUER_ID'
+  PRIVATE_KEY = 'APP_STORE_CONNECT_PRIVATE_KEY'
+end

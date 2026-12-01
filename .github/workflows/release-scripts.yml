@@ -9,6 +9,9 @@ on:
       - '.github/workflows/release-channels.yml'
       - '.github/workflows/release-scripts.yml'
       - '.github/workflows/mobile.yml'
+      - 'fastlane/**'
+      - 'Gemfile'
+      - 'Gemfile.lock'
   pull_request:
     paths:
       - '.github/scripts/**'
@@ -16,6 +19,9 @@ on:
       - '.github/workflows/release-channels.yml'
       - '.github/workflows/release-scripts.yml'
       - '.github/workflows/mobile.yml'
+      - 'fastlane/**'
+      - 'Gemfile'
+      - 'Gemfile.lock'
 
 permissions:
   contents: read
@@ -36,5 +42,23 @@ jobs:
         run: bash .github/scripts/test-package-linux.sh
       - name: Verify the draft release guard
         run: bash .github/scripts/test-draft-release.sh
+      - name: Verify the release ancestry check
+        run: bash .github/scripts/test-check-release-ancestry.sh
       - name: Verify the mobile publishing check
         run: bash .github/scripts/test-mobile-readiness.sh
+
+  fastlane:
+    name: Fastlane
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@b1da4809b005e0178fe08a1d57317bffc00b7b4c # v1.332.0
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - name: Test release lanes
+        run: for test in fastlane/test/*_test.rb; do bundle exec ruby "$test" || exit 1; done
+      - name: Load the Fastfile
+        run: bundle exec fastlane lanes

@@ -1,14 +1,11 @@
-require 'json'
+require_relative 'app_store_connect'
 require_relative 'promotion_target'
 require_relative 'release_version'
 require_relative 'release_version_code'
+require_relative 'signing_lane'
+require_relative 'tauri_config'
 
 default_platform(:android)
-
-def write_config(path, config)
-  File.write(path, JSON.generate(config))
-  UI.success("Wrote #{path}: #{JSON.generate(config)}")
-end
 
 platform :android do
   desc 'Write a Tauri config holding the next Play versionCode (pass version: and config:)'
@@ -19,7 +16,8 @@ platform :android do
       logger: ->(message) { UI.message(message) },
     )
     UI.success("versionCode #{result.code} (remote_max=#{result.remote_max || 'n/a'})")
-    write_config(options.fetch(:config), { bundle: { android: { versionCode: result.code } } })
+    path = options.fetch(:config)
+    UI.success("Wrote #{path}: #{TauriConfig.write(path, { bundle: { android: { versionCode: result.code } } })}")
   end
 
   desc 'Upload a signed AAB to a Play track (pass aab:, track:, release_status:)'
@@ -61,13 +59,40 @@ platform :android do
   end
 end
 
+platform :mac do
+  desc 'Import the Developer ID certificate from match into a new keychain and export its identity hash (pass keychain:)'
+  lane :signing do |options|
+    SigningLane.new(actions: self).mac(keychain: options.fetch(SigningLane::KEYCHAIN_ARGUMENT))
+  end
+
+  desc 'Create, renew or reuse the Developer ID certificate in match storage (Account Holder, interactive Apple ID login)'
+  lane :signing_setup do
+    SigningLane.new(actions: self).mac_setup
+  end
+end
+
 platform :ios do
   private_lane :api_key do
     app_store_connect_api_key(
-      key_id: ENV.fetch('APP_STORE_CONNECT_API_KEY_ID'),
-      issuer_id: ENV.fetch('APP_STORE_CONNECT_API_ISSUER_ID'),
-      key_content: ENV.fetch('APP_STORE_CONNECT_API_KEY'),
+      key_id: ENV.fetch(AppStoreConnect::KEY_ID),
+      issuer_id: ENV.fetch(AppStoreConnect::ISSUER_ID),
+      key_content: ENV.fetch(AppStoreConnect::PRIVATE_KEY),
       is_key_content_base64: true,
+    )
+  end
+
+  desc 'Import the App Store certificate and profile from match into a throwaway keychain and export them (pass keychain:)'
+  lane :signing do |options|
+    SigningLane.new(actions: self).ios(
+      keychain: options.fetch(SigningLane::KEYCHAIN_ARGUMENT),
+      app_identifier: CredentialsManager::AppfileConfig.try_fetch_value(:app_identifier),
+    )
+  end
+
+  desc 'Register the App ID and create, renew or reuse the App Store certificate and profile in match storage (interactive Apple ID login)'
+  lane :signing_setup do
+    SigningLane.new(actions: self).ios_setup(
+      app_identifier: CredentialsManager::AppfileConfig.try_fetch_value(:app_identifier),
     )
   end
 
@@ -75,13 +100,12 @@ platform :ios do
   lane :build_number do |options|
     api_key
     latest = latest_testflight_build_number(initial_build_number: 0).to_i
-    write_config(
-      options.fetch(:config),
-      {
-        version: ReleaseVersion.marketing(options.fetch(:version)),
-        bundle: { iOS: { bundleVersion: (latest + 1).to_s } },
-      },
-    )
+    path = options.fetch(:config)
+    config = {
+      version: ReleaseVersion.marketing(options.fetch(:version)),
+      bundle: { iOS: { bundleVersion: (latest + 1).to_s } },
+    }
+    UI.success("Wrote #{path}: #{TauriConfig.write(path, config)}")
   end
 
   desc 'Upload a signed IPA to TestFlight (pass ipa:)'

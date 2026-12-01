@@ -62,3 +62,6 @@ jobs:
         run: |
           sh scripts/test-e2e-setup.sh
           bash scripts/test-e2e-setup.sh
+
+      - name: Verify the signing setup against faked aws, security, openssl, bundle and gh
+        run: bash scripts/test-signing-setup.sh

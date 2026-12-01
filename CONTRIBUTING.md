@@ -142,7 +142,6 @@ refactor: Simplify LiteLLM routing configuration
    ```
 
 3. **Test core functionality**
-
    - Access web UI
    - Send test queries
    - Verify model routing
@@ -316,7 +315,6 @@ Before submitting a PR, verify:
    ```
 
 3. **Create Pull Request**
-
    - Go to GitHub and click "New Pull Request"
    - Select your feature branch
    - Fill out the PR template completely
@@ -535,14 +533,43 @@ Releases are immutable once published: GitHub refuses any asset added afterwards
 git tag v1.2.3 <commit on main whose CI is green>
 git push origin v1.2.3
 gh release create v1.2.3 --draft --verify-tag --title 'Zone 1.2.3' --notes-file notes.md
-gh workflow run release.yml -f tag=v1.2.3
+gh workflow run release.yml --ref main -f tag=v1.2.3
 ```
 
-Skipping `gh release create` is fine: the workflow then drafts the release with generated notes. Never publish the draft by hand. Homebrew and APT follow in the **Release Channels** workflow, which also runs on its own (`gh workflow run release-channels.yml -f tag=v1.2.3`) for a release that's already published. A tag whose release is already published can't be released again, so fix forward with the next version.
-
-The Android and iOS jobs publish only when all of their signing secrets are set. A platform with none of them set is skipped with a warning and the rest of the release goes ahead; one with only some set fails the run, naming the missing secrets. The macOS app is built and shipped either way, but without `APPLE_CERTIFICATE` it is only ad-hoc signed, and Gatekeeper refuses to open it.
+Dispatch the workflow from `main`: only runs from `main` can reach the signing certificates, so a run from any other branch can't sign. Skipping `gh release create` is fine: the workflow then drafts the release with generated notes. Never publish the draft by hand. Homebrew and APT follow in the **Release Channels** workflow, which also runs on its own (`gh workflow run release-channels.yml -f tag=v1.2.3`) for a release that's already published. A tag whose release is already published can't be released again, so fix forward with the next version.
 
 LTS tags (`vX.Y.Z-lts`) follow [docs/LTS.md](docs/LTS.md) instead.
+
+### Signing
+
+Apple certificates and profiles live in [fastlane match](https://docs.fastlane.tools/actions/match/) storage: the S3 bucket `bitecode-zone-signing` in `ap-southeast-2`, encrypted with `MATCH_PASSWORD`. The signing jobs run in the protected `signing` environment, which deploys only from `main` and holds the `MATCH_PASSWORD` secret. They read the bucket through the read-only AWS role `zone-signing-reader`, named by the `ZONE_SIGNING_ROLE` repository variable and assumed with GitHub OIDC. The role trusts only tokens for `environment:signing`, so pull requests and other branches build unsigned. The Release workflow also refuses a tag whose commit isn't on `main`, checked against the fully qualified `refs/remotes/origin/main` so a tag named `origin/main` can't stand in for the branch, and an unmerged commit can't reach the signing certificate.
+
+The bucket (private, versioned, encrypted, TLS-only), the role, the `signing` environment and the repository variables `ZONE_SIGNING_ROLE` and `ZONE_SIGNING_BUCKET` already exist in the Bitecode AWS account (`730986603828`). `ZONE_SIGNING_BUCKET` and `ZONE_SIGNING_REGION` are optional and override the default bucket and region.
+
+- **macOS**: with `MATCH_PASSWORD`, the macOS jobs run `fastlane mac signing` to install the Developer ID certificate, and `package-tauri.sh` signs the app, then notarizes it when the three App Store Connect secrets are set. Without `MATCH_PASSWORD` the app ships ad-hoc signed; with it but without the App Store Connect secrets, it ships signed but not notarized. Either way the run warns, and Gatekeeper refuses to open the app.
+- **iOS**: publishing is opt-in. Set the repository variable `ZONE_IOS_PUBLISH` to `true` once the app record exists in App Store Connect. It then needs `MATCH_PASSWORD`, `APPLE_TEAM_ID`, `ZONE_SIGNING_ROLE` and the three App Store Connect secrets. With the opt-in unset, iOS is skipped with a warning and the rest of the release goes ahead; with it set and anything missing, the run fails and names what's missing.
+- **Android**: publishes only when all of its secrets are set. None set skips it with a warning; some set fails the run, naming the missing ones.
+
+One-time setup:
+
+1. Create a team API key at [App Store Connect → Integrations](https://appstoreconnect.apple.com/access/integrations/api) under **Team Keys**, with the Developer role. Set the secrets `APP_STORE_CONNECT_API_KEY` (the `.p8`, base64-encoded), `APP_STORE_CONNECT_API_KEY_ID` and `APP_STORE_CONNECT_API_ISSUER_ID`:
+
+   ```sh
+   base64 -i AuthKey_XXXX.p8 | gh secret set APP_STORE_CONNECT_API_KEY -R bitecodehq/zone
+   gh secret set APP_STORE_CONNECT_API_KEY_ID -R bitecodehq/zone
+   gh secret set APP_STORE_CONNECT_API_ISSUER_ID -R bitecodehq/zone
+   ```
+
+2. The Apple Account Holder runs the signing setup, since only they can create Developer ID certificates. The team ID is under **Membership details** at [developer.apple.com/account](https://developer.apple.com/account). Log in to AWS right before: the script exports the session's credentials once, and they don't refresh during the run.
+
+   ```sh
+   aws login --profile bitecode
+   FASTLANE_USER=<Apple ID> scripts/signing-setup.sh <team id>
+   ```
+
+   The script keeps `MATCH_PASSWORD` in their macOS login keychain (service `zone-match-password`) and stops if it can't store it there. It runs the iOS lanes first, registering the App ID with `produce` and creating or reusing the App Store certificate and profile, then the macOS lanes for the Developer ID certificate. Last, it sets `MATCH_PASSWORD` in the `signing` environment and `APPLE_TEAM_ID` as a repository variable.
+
+Rerun `scripts/signing-setup.sh` when a certificate expires or the profile lapses: it renews what has expired and reuses the rest. A revoked certificate still looks valid to match, so remove it first, then rerun. Either delete its objects under `<team id>/` in the bucket, or run `bundle exec fastlane match nuke distribution` (iOS) or `bundle exec fastlane match nuke developer_id` (macOS) with the same `MATCH_PASSWORD`, `APPLE_TEAM_ID` and AWS credentials the script uses. `nuke` revokes every certificate of that type on the team, not only the revoked one.
 
 ## Getting Help
 

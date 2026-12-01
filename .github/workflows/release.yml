@@ -28,10 +28,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Record the tagged commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Require the tagged commit to be on main
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        # The checkout is the unverified tag, so run the check from the workflow's own commit.
+        run: |
+          git show "$GITHUB_SHA:.github/scripts/check-release-ancestry.sh" > "$RUNNER_TEMP/check-release-ancestry.sh"
+          bash "$RUNNER_TEMP/check-release-ancestry.sh" "$SHA" refs/remotes/origin/main
       - name: Hold the assets in a draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,6 +112,12 @@ jobs:
     name: Binary (${{ matrix.target }})
     needs: [prepare-release, frontend]
     runs-on: ${{ matrix.os }}
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SIGNING: ${{ matrix.kind == 'macos' && secrets.MATCH_PASSWORD != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -177,26 +191,61 @@ jobs:
             --bundles app \
             --ci \
             -- --locked
-      - name: Import Developer ID certificate
+      - name: Check signing configuration
         if: matrix.kind == 'macos'
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          ROLE: ${{ vars.ZONE_SIGNING_ROLE }}
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          NOTARY_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY != '' }}
+          NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID != '' }}
+          NOTARY_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID != '' }}
         run: |
-          if [[ -z $APPLE_CERTIFICATE ]]; then
-            echo "APPLE_CERTIFICATE is not set; Zone.app stays ad-hoc signed"
+          if [[ $SIGNING != true ]]; then
+            echo "::warning title=Zone.app is ad-hoc signed::MATCH_PASSWORD is not set in the signing environment, so Gatekeeper will refuse to open this Zone.app"
             exit 0
           fi
-          .github/scripts/import-signing-certificate.sh "$RUNNER_TEMP/signing.keychain-db"
-          if [[ -n $APP_STORE_CONNECT_API_KEY ]]; then
-            echo "$APP_STORE_CONNECT_API_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          missing=()
+          [[ -n $ROLE ]] || missing+=(ZONE_SIGNING_ROLE)
+          [[ -n $TEAM ]] || missing+=(APPLE_TEAM_ID)
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error title=Signing variables missing::MATCH_PASSWORD is set but these variables are empty: ${missing[*]}"
+            exit 1
+          fi
+          if [[ $NOTARY_KEY != true || $NOTARY_KEY_ID != true || $NOTARY_ISSUER_ID != true ]]; then
+            echo "::warning title=Zone.app is not notarized::Zone.app is signed but APP_STORE_CONNECT_API_KEY, APP_STORE_CONNECT_API_KEY_ID and APP_STORE_CONNECT_API_ISSUER_ID are not all set, so it is not notarized and Gatekeeper will still block it"
+          fi
+      - uses: ruby/setup-ruby@b1da4809b005e0178fe08a1d57317bffc00b7b4c # v1.332.0
+        if: env.SIGNING == 'true'
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - name: Get signing credentials
+        if: env.SIGNING == 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.ZONE_SIGNING_ROLE }}
+          role-duration-seconds: 900
+          aws-region: ${{ vars.ZONE_SIGNING_REGION || 'ap-southeast-2' }}
+      - name: Install Developer ID certificate
+        if: env.SIGNING == 'true'
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ZONE_SIGNING_BUCKET: ${{ vars.ZONE_SIGNING_BUCKET }}
+          ZONE_SIGNING_REGION: ${{ vars.ZONE_SIGNING_REGION }}
+        run: bundle exec fastlane mac signing keychain:"$RUNNER_TEMP/signing.keychain-db"
+      - name: Decode notary key
+        if: env.SIGNING == 'true'
+        env:
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          if [[ -n $APP_STORE_CONNECT_PRIVATE_KEY ]]; then
+            echo "$APP_STORE_CONNECT_PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
           fi
       - name: Package
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
@@ -270,6 +319,7 @@ jobs:
     needs: prepare-release
     permissions:
       contents: write
+      id-token: write
     uses: ./.github/workflows/mobile.yml
     with:
       version: ${{ needs.prepare-release.outputs.version }}

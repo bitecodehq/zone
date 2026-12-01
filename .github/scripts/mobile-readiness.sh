@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Decide whether a platform's release job can publish.
-# Usage: mobile-readiness.sh <platform> <publish> <secret name>... [-- <shared secret name>...]
-# Each named variable holds "true" when that secret is set, never the secret itself.
-# Shared secrets also serve other jobs, so they alone never make a platform configured.
+# Usage: mobile-readiness.sh <platform> <publish> <setting name>... [-- <shared setting name>...]
+# Each named variable holds "true" when that secret or variable is set, never its value.
+# Shared settings also serve other jobs, so they alone never make a platform configured.
 # Prints ready=true or ready=false; a partly configured platform fails.
 set -euo pipefail
 
 usage() {
-  echo "usage: mobile-readiness.sh <platform> <publish> <secret name>... [-- <shared secret name>...]" >&2
+  echo "usage: mobile-readiness.sh <platform> <publish> <setting name>... [-- <shared setting name>...]" >&2
   exit 2
 }
 
@@ -40,7 +40,7 @@ for name in "${own[@]}"; do
 done
 
 if [[ $configured != true ]]; then
-  echo "::warning title=$platform release skipped::no $platform signing secrets are configured" >&2
+  echo "::warning title=$platform release skipped::$platform publishing is not configured" >&2
   echo "ready=false"
   exit 0
 fi
