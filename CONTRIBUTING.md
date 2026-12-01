@@ -542,9 +542,11 @@ LTS tags (`vX.Y.Z-lts`) follow [docs/LTS.md](docs/LTS.md) instead.
 
 ### Signing
 
-Apple certificates and profiles live in [fastlane match](https://docs.fastlane.tools/actions/match/) storage: the S3 bucket `bitecode-zone-signing` in `ap-southeast-2`, encrypted with `MATCH_PASSWORD`. CI reads them through the read-only AWS role in the `ZONE_SIGNING_ROLE` repository variable, assumed with GitHub OIDC. The role trusts only `refs/heads/main`, so pull requests build unsigned.
+Apple certificates and profiles live in [fastlane match](https://docs.fastlane.tools/actions/match/) storage: the S3 bucket `bitecode-zone-signing` in `ap-southeast-2`, encrypted with `MATCH_PASSWORD`. The signing jobs run in the protected `signing` environment, which deploys only from `main` and holds the `MATCH_PASSWORD` secret. They read the bucket through the read-only AWS role `zone-signing-reader`, named by the `ZONE_SIGNING_ROLE` repository variable and assumed with GitHub OIDC. The role trusts only tokens for `environment:signing`, so pull requests and other branches build unsigned. The Release workflow also refuses a tag whose commit isn't on `main`, so an unmerged commit can't reach the signing certificate.
 
-- **macOS**: when the `MATCH_PASSWORD` secret is set, the macOS jobs run `fastlane mac signing` to install the Developer ID certificate, and `package-tauri.sh` signs the app. It also notarizes when the three App Store Connect secrets are set. Without `MATCH_PASSWORD` the app still ships, but only ad-hoc signed, and Gatekeeper refuses to open it.
+The bucket (private, versioned, encrypted, TLS-only), the role, the `signing` environment and the repository variables `ZONE_SIGNING_ROLE` and `ZONE_SIGNING_BUCKET` already exist in the Bitecode AWS account (`730986603828`). `ZONE_SIGNING_BUCKET` and `ZONE_SIGNING_REGION` are optional and override the default bucket and region.
+
+- **macOS**: with `MATCH_PASSWORD`, the macOS jobs run `fastlane mac signing` to install the Developer ID certificate, and `package-tauri.sh` signs the app, then notarizes it when the three App Store Connect secrets are set. Without `MATCH_PASSWORD` the app ships ad-hoc signed; with it but without the App Store Connect secrets, it ships signed but not notarized. Either way the run warns, and Gatekeeper refuses to open the app.
 - **iOS**: publishing is opt-in. Set the repository variable `ZONE_IOS_PUBLISH` to `true` once the app record exists in App Store Connect. It then needs `MATCH_PASSWORD`, `APPLE_TEAM_ID`, `ZONE_SIGNING_ROLE` and the three App Store Connect secrets. With the opt-in unset, iOS is skipped with a warning and the rest of the release goes ahead; with it set and anything missing, the run fails and names what's missing.
 - **Android**: publishes only when all of its secrets are set. None set skips it with a warning; some set fails the run, naming the missing ones.
 
@@ -558,16 +560,16 @@ One-time setup:
    gh secret set APP_STORE_CONNECT_API_ISSUER_ID -R bitecodehq/zone
    ```
 
-2. The Apple Account Holder runs the signing setup, since only they can create Developer ID certificates. The team ID is under **Membership details** at [developer.apple.com/account](https://developer.apple.com/account).
+2. The Apple Account Holder runs the signing setup, since only they can create Developer ID certificates. The team ID is under **Membership details** at [developer.apple.com/account](https://developer.apple.com/account). Log in to AWS right before: the script exports the session's credentials once, and they don't refresh during the run.
 
    ```sh
    aws login --profile bitecode
    FASTLANE_USER=<Apple ID> scripts/signing-setup.sh <team id>
    ```
 
-   The script keeps `MATCH_PASSWORD` in their macOS login keychain (service `zone-match-password`). It creates or reuses the Developer ID certificate and the iOS App Store certificate and profile in the bucket, then sets the `MATCH_PASSWORD` secret and the `APPLE_TEAM_ID` variable.
+   The script keeps `MATCH_PASSWORD` in their macOS login keychain (service `zone-match-password`) and stops if it can't store it there. It runs the iOS lanes first, registering the App ID with `produce` and creating or reusing the App Store certificate and profile, then the macOS lanes for the Developer ID certificate. Last, it sets `MATCH_PASSWORD` in the `signing` environment and `APPLE_TEAM_ID` as a repository variable.
 
-Rerun `scripts/signing-setup.sh` when a certificate expires or is revoked, or the profile lapses. It reuses whatever is still valid.
+Rerun `scripts/signing-setup.sh` when a certificate expires or the profile lapses: it renews what has expired and reuses the rest. A revoked certificate still looks valid to match, so remove it first, then rerun. Either delete its objects under `<team id>/` in the bucket, or run `bundle exec fastlane match nuke distribution` (iOS) or `bundle exec fastlane match nuke developer_id` (macOS) with the same `MATCH_PASSWORD`, `APPLE_TEAM_ID` and AWS credentials the script uses. `nuke` revokes every certificate of that type on the team, not only the revoked one.
 
 ## Getting Help
 
