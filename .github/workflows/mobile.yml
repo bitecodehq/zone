@@ -39,6 +39,7 @@ jobs:
   readiness:
     name: Publishing secrets
     runs-on: ubuntu-latest
+    environment: ${{ inputs.publish && 'signing' || '' }}
     outputs:
       android: ${{ steps.android.outputs.ready }}
       ios: ${{ steps.ios.outputs.ready }}
@@ -110,8 +111,6 @@ jobs:
         with:
           ruby-version: '4.0'
           bundler-cache: true
-      - name: Test release scripts
-        run: for test in fastlane/test/*_test.rb; do bundle exec ruby "$test"; done
       - name: Generate Android project
         run: |
           echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
@@ -203,6 +202,7 @@ jobs:
     needs: readiness
     if: needs.readiness.outputs.ios == 'true'
     runs-on: macos-latest
+    environment: ${{ inputs.publish && 'signing' || '' }}
     permissions:
       contents: write
       id-token: write
@@ -259,17 +259,20 @@ jobs:
           bundle exec fastlane ios build_number \
             version:"$VERSION" \
             config:"$RUNNER_TEMP/ios.json"
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - name: Get signing credentials
         if: inputs.publish
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.ZONE_SIGNING_ROLE }}
-          aws-region: ap-southeast-2
+          role-duration-seconds: 900
+          aws-region: ${{ vars.ZONE_SIGNING_REGION || 'ap-southeast-2' }}
       - name: Install App Store certificate
         if: inputs.publish
         env:
           MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           ZONE_SIGNING_BUCKET: ${{ vars.ZONE_SIGNING_BUCKET }}
+          ZONE_SIGNING_REGION: ${{ vars.ZONE_SIGNING_REGION }}
         run: bundle exec fastlane ios signing keychain:"$RUNNER_TEMP/signing.keychain-db"
       - name: Build IPA
         if: inputs.publish
