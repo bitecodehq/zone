@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Decide whether a platform's release job can publish.
 # Usage: mobile-readiness.sh <platform> <publish> <secret name>...
-# Prints ready=true or ready=false; secret values are read from the environment.
+# Each named variable holds "true" when that secret is set, never the secret itself.
+# Prints ready=true or ready=false; a partly configured platform fails.
 set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
@@ -20,13 +21,18 @@ fi
 
 missing=()
 for name in "$@"; do
-  [[ -n ${!name:-} ]] || missing+=("$name")
+  [[ ${!name:-} == true ]] || missing+=("$name")
 done
 
-if [[ ${#missing[@]} -gt 0 ]]; then
-  echo "::warning title=$platform release skipped::missing secrets: ${missing[*]}" >&2
+if [[ ${#missing[@]} -eq $# ]]; then
+  echo "::warning title=$platform release skipped::no $platform signing secrets are configured" >&2
   echo "ready=false"
   exit 0
+fi
+
+if [[ ${#missing[@]} -gt 0 ]]; then
+  echo "::error title=$platform publishing secrets incomplete::missing: ${missing[*]}" >&2
+  exit 1
 fi
 
 echo "ready=true"
