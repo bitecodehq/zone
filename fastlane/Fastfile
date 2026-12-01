@@ -1,13 +1,54 @@
 require 'json'
+require 'securerandom'
+require_relative 'app_store_connect'
+require_relative 'github_environment'
+require_relative 'ios_signing'
+require_relative 'keychain'
 require_relative 'promotion_target'
 require_relative 'release_version'
 require_relative 'release_version_code'
+require_relative 'signing'
+require_relative 'signing_identity'
 
 default_platform(:android)
+
+APP_NAME = 'Zone'
+GITHUB_ENVIRONMENT_VARIABLE = 'GITHUB_ENV'
+SIGNING_IDENTITY_VARIABLE = 'APPLE_SIGNING_IDENTITY'
+KEYCHAIN_TIMEOUT = 21_600
+DEVELOPER_ID_TYPE = 'developer_id'
+APP_STORE_TYPE = 'appstore'
+MACOS_PLATFORM = 'macos'
+IOS_PLATFORM = 'ios'
 
 def write_config(path, config)
   File.write(path, JSON.generate(config))
   UI.success("Wrote #{path}: #{JSON.generate(config)}")
+end
+
+def bundle_identifier
+  CredentialsManager::AppfileConfig.try_fetch_value(:app_identifier)
+end
+
+def github_environment
+  GithubEnvironment.new(path: ENV.fetch(GITHUB_ENVIRONMENT_VARIABLE))
+end
+
+def signing_keychain(path)
+  password = SecureRandom.hex
+  create_keychain(
+    path: path,
+    password: password,
+    unlock: true,
+    timeout: KEYCHAIN_TIMEOUT,
+    add_to_search_list: true,
+    default_keychain: false,
+  )
+  password
+end
+
+def keychain(path)
+  Keychain.new(path: path, runner: ->(*command, log:) { sh(*command, log: log) })
 end
 
 platform :android do
@@ -61,13 +102,83 @@ platform :android do
   end
 end
 
+platform :mac do
+  desc 'Import the Developer ID certificate from match into a new keychain and export its identity (pass keychain:)'
+  lane :signing do |options|
+    path = options.fetch(Signing::KEYCHAIN_ARGUMENT)
+    password = signing_keychain(path)
+    match(
+      type: DEVELOPER_ID_TYPE,
+      platform: MACOS_PLATFORM,
+      skip_provisioning_profiles: true,
+      readonly: true,
+      keychain_name: path,
+      keychain_password: password,
+      **Signing.storage,
+    )
+    github_environment.export(
+      SIGNING_IDENTITY_VARIABLE,
+      keychain(path).identity(SigningIdentity::DEVELOPER_ID),
+      secret: false,
+    )
+  end
+
+  desc 'Create or reuse the Developer ID certificate in match storage (Account Holder, interactive Apple ID login)'
+  lane :signing_setup do
+    match(
+      type: DEVELOPER_ID_TYPE,
+      platform: MACOS_PLATFORM,
+      skip_provisioning_profiles: true,
+      readonly: false,
+      **Signing.storage,
+    )
+  end
+end
+
 platform :ios do
   private_lane :api_key do
     app_store_connect_api_key(
-      key_id: ENV.fetch('APP_STORE_CONNECT_API_KEY_ID'),
-      issuer_id: ENV.fetch('APP_STORE_CONNECT_API_ISSUER_ID'),
-      key_content: ENV.fetch('APP_STORE_CONNECT_API_KEY'),
+      key_id: ENV.fetch(AppStoreConnect::KEY_ID),
+      issuer_id: ENV.fetch(AppStoreConnect::ISSUER_ID),
+      key_content: ENV.fetch(AppStoreConnect::PRIVATE_KEY),
       is_key_content_base64: true,
+    )
+  end
+
+  desc 'Import the App Store certificate and profile from match into a new keychain and export them (pass keychain:)'
+  lane :signing do |options|
+    path = options.fetch(Signing::KEYCHAIN_ARGUMENT)
+    password = signing_keychain(path)
+    match(
+      type: APP_STORE_TYPE,
+      platform: IOS_PLATFORM,
+      app_identifier: bundle_identifier,
+      readonly: true,
+      keychain_name: path,
+      keychain_password: password,
+      **Signing.storage,
+    )
+    IosSigning.new(
+      keychain: keychain(path),
+      environment: github_environment,
+      app_identifier: bundle_identifier,
+    ).export
+  end
+
+  desc 'Register the App ID and create or reuse the App Store certificate and profile in match storage (interactive Apple ID login)'
+  lane :signing_setup do
+    produce(
+      app_identifier: bundle_identifier,
+      app_name: APP_NAME,
+      skip_itc: true,
+      team_id: Signing.team_id,
+    )
+    match(
+      type: APP_STORE_TYPE,
+      platform: IOS_PLATFORM,
+      app_identifier: bundle_identifier,
+      readonly: false,
+      **Signing.storage,
     )
   end
 
