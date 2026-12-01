@@ -104,6 +104,11 @@ jobs:
     name: Binary (${{ matrix.target }})
     needs: [prepare-release, frontend]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SIGNING: ${{ secrets.MATCH_PASSWORD != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -177,26 +182,50 @@ jobs:
             --bundles app \
             --ci \
             -- --locked
-      - name: Import Developer ID certificate
+      - name: Check signing role
+        if: matrix.kind == 'macos' && env.SIGNING == 'true'
+        env:
+          ROLE: ${{ vars.ZONE_SIGNING_ROLE }}
+        run: |
+          if [[ -z $ROLE ]]; then
+            echo "::error::MATCH_PASSWORD is set but the ZONE_SIGNING_ROLE variable is empty"
+            exit 1
+          fi
+      - uses: ruby/setup-ruby@b1da4809b005e0178fe08a1d57317bffc00b7b4c # v1.332.0
+        if: matrix.kind == 'macos' && env.SIGNING == 'true'
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - name: Get signing credentials
+        if: matrix.kind == 'macos' && env.SIGNING == 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.ZONE_SIGNING_ROLE }}
+          aws-region: ap-southeast-2
+      - name: Install Developer ID certificate
         if: matrix.kind == 'macos'
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ZONE_SIGNING_BUCKET: ${{ vars.ZONE_SIGNING_BUCKET }}
         run: |
-          if [[ -z $APPLE_CERTIFICATE ]]; then
-            echo "APPLE_CERTIFICATE is not set; Zone.app stays ad-hoc signed"
+          if [[ $SIGNING != true ]]; then
+            echo "::notice::MATCH_PASSWORD is not set; Zone.app stays ad-hoc signed"
             exit 0
           fi
-          .github/scripts/import-signing-certificate.sh "$RUNNER_TEMP/signing.keychain-db"
-          if [[ -n $APP_STORE_CONNECT_API_KEY ]]; then
-            echo "$APP_STORE_CONNECT_API_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          bundle exec fastlane mac signing keychain:"$RUNNER_TEMP/signing.keychain-db"
+      - name: Decode notary key
+        if: matrix.kind == 'macos' && env.SIGNING == 'true'
+        env:
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          if [[ -n $APP_STORE_CONNECT_PRIVATE_KEY ]]; then
+            echo "$APP_STORE_CONNECT_PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
           fi
       - name: Package
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
@@ -270,6 +299,7 @@ jobs:
     needs: prepare-release
     permissions:
       contents: write
+      id-token: write
     uses: ./.github/workflows/mobile.yml
     with:
       version: ${{ needs.prepare-release.outputs.version }}
