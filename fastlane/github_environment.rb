@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 class GithubEnvironment
+  VARIABLE = 'GITHUB_ENV'
   MASK_COMMAND = '::add-mask::'
 
   def initialize(path:, output: $stdout)

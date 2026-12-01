@@ -4,9 +4,9 @@ class Signing
   TEAM_VARIABLE = 'APPLE_TEAM_ID'
   BUCKET_VARIABLE = 'ZONE_SIGNING_BUCKET'
   DEFAULT_BUCKET = 'bitecode-zone-signing'
-  REGION = 'ap-southeast-2'
+  REGION_VARIABLE = 'ZONE_SIGNING_REGION'
+  DEFAULT_REGION = 'ap-southeast-2'
   STORAGE = 's3'
-  KEYCHAIN_ARGUMENT = :keychain
 
   def self.team_id(variables = ENV)
     team = variables[TEAM_VARIABLE]
@@ -16,16 +16,25 @@ class Signing
   end
 
   def self.bucket(variables = ENV)
-    bucket = variables[BUCKET_VARIABLE]
-    bucket.nil? || bucket.empty? ? DEFAULT_BUCKET : bucket
+    setting(variables, BUCKET_VARIABLE, DEFAULT_BUCKET)
+  end
+
+  def self.region(variables = ENV)
+    setting(variables, REGION_VARIABLE, DEFAULT_REGION)
   end
 
   def self.storage(variables = ENV)
     {
       storage_mode: STORAGE,
       s3_bucket: bucket(variables),
-      s3_region: REGION,
+      s3_region: region(variables),
       team_id: team_id(variables),
     }
   end
+
+  def self.setting(variables, name, default)
+    value = variables[name]
+    value.nil? || value.empty? ? default : value
+  end
+  private_class_method :setting
 end

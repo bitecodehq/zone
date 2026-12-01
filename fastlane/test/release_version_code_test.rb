@@ -3,6 +3,8 @@
 require_relative '../release_version_code'
 require_relative 'assertions'
 
+include Assertions
+
 assert_equal '1.2.3', ReleaseVersion.marketing('v1.2.3-rc.1')
 assert_equal 1_002_003, ReleaseVersion.code('1.2.3+build.4')
 assert_raises(ArgumentError) { ReleaseVersion.code('1.2') }

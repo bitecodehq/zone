@@ -5,6 +5,8 @@ require 'tempfile'
 require_relative '../github_environment'
 require_relative 'assertions'
 
+include Assertions
+
 Tempfile.create('github_env') do |file|
   file.write("EXISTING=value\n")
   file.flush

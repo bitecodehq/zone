@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'base64'
+require 'match'
 require 'stringio'
 require 'tempfile'
 require_relative '../github_environment'
@@ -9,23 +10,31 @@ require_relative '../keychain'
 require_relative 'assertions'
 require_relative 'recording_runner'
 
+include Assertions
+
 app_identifier = 'io.bitecode.zone'
-profile_variable = "sigh_#{app_identifier}_appstore_profile-path"
+profile_variable = Match::Utils.environment_variable_name_profile_path(
+  app_identifier: app_identifier,
+  type: 'appstore',
+  platform: 'ios',
+)
 keychain_path = '/tmp/zone-signing.keychain-db'
 certificate = "\x30\x82\x0A\xFF pkcs12".b
 profile = "\x30\x80 mobileprovision".b
 
-def export_directory(runner)
-  destination = runner.calls.last.command[runner.calls.last.command.index(RecordingRunner::OUTPUT_FLAG) + 1]
-  File.dirname(destination)
+export_directory = lambda do |runner|
+  command = runner.calls.last.command
+  File.dirname(command[command.index(RecordingRunner::OUTPUT_FLAG) + 1])
 end
+
+assert_equal profile_variable, IosSigning.profile_variable(app_identifier)
 
 Tempfile.create('github_env') do |environment_file|
   Tempfile.create(['profile', '.mobileprovision'], binmode: true) do |profile_file|
     profile_file.write(profile)
     profile_file.flush
 
-    runner = RecordingRunner.new(certificate: certificate)
+    runner = RecordingRunner.new(RecordingRunner.writing(certificate))
     output = StringIO.new
     IosSigning.new(
       keychain: Keychain.new(path: keychain_path, runner: runner),
@@ -44,7 +53,7 @@ Tempfile.create('github_env') do |environment_file|
       ['security', 'export', '-k', keychain_path, '-t', 'identities', '-f', 'pkcs12', '-P', password, '-o', destination],
       call.command,
     )
-    assert !File.exist?(export_directory(runner)), 'Temporary certificate directory survived a successful export'
+    assert !File.exist?(export_directory.call(runner)), 'Temporary certificate directory survived a successful export'
 
     encoded_certificate = Base64.strict_encode64(certificate)
     encoded_profile = Base64.strict_encode64(profile)
@@ -68,7 +77,7 @@ Tempfile.create('github_env') do |environment_file|
     profile_file.write(profile)
     profile_file.flush
 
-    runner = RecordingRunner.new(failure: RuntimeError.new('security export failed'))
+    runner = RecordingRunner.new(RuntimeError.new('security export failed'))
     output = StringIO.new
     signing = IosSigning.new(
       keychain: Keychain.new(path: keychain_path, runner: runner),
@@ -78,14 +87,14 @@ Tempfile.create('github_env') do |environment_file|
     )
 
     assert_raises(RuntimeError) { signing.export }
-    assert !File.exist?(export_directory(runner)), 'Temporary certificate directory survived a failed export'
+    assert !File.exist?(export_directory.call(runner)), 'Temporary certificate directory survived a failed export'
     assert_equal '', output.string
     assert_equal '', File.read(environment_file.path)
   end
 end
 
 Tempfile.create('github_env') do |environment_file|
-  runner = RecordingRunner.new(certificate: certificate)
+  runner = RecordingRunner.new
   output = StringIO.new
   signing = IosSigning.new(
     keychain: Keychain.new(path: keychain_path, runner: runner),

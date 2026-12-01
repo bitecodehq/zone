@@ -5,17 +5,19 @@ require_relative '../keychain'
 require_relative 'assertions'
 require_relative 'recording_runner'
 
+include Assertions
+
 path = '/tmp/zone-signing.keychain-db'
-identity = 'Developer ID Application: Bitecode Pty Ltd (ABCDE12345)'
+identity_hash = '89ABCDEF0123456789ABCDEF0123456789ABCDEF'
 identities = <<~OUTPUT
-  1) 89ABCDEF0123456789ABCDEF0123456789ABCDEF "#{identity}"
+  1) #{identity_hash} "Developer ID Application: Bitecode Pty Ltd (ABCDE12345)"
      1 valid identities found
 OUTPUT
 
-runner = RecordingRunner.new(identities: identities)
+runner = RecordingRunner.new(identities, '', '')
 keychain = Keychain.new(path: path, runner: runner)
 
-assert_equal identity, keychain.identity(SigningIdentity::DEVELOPER_ID)
+assert_equal identity_hash, keychain.identity(SigningIdentity::DEVELOPER_ID)
 assert_equal [RecordingRunner::Call.new(
   command: ['security', 'find-identity', '-v', '-p', 'codesigning', path],
   log: true,
@@ -34,7 +36,10 @@ Dir.mktmpdir do |directory|
   ), runner.calls.last
 end
 
-assert_equal 2, runner.calls.length
+keychain.delete
+assert_equal RecordingRunner::Call.new(command: ['security', 'delete-keychain', path], log: true), runner.calls.last
+
+assert_equal 3, runner.calls.length
 assert runner.logged.none? { |call| call.command.include?(password) }, 'Password reached a logged command'
 
 puts 'keychain_test passed'

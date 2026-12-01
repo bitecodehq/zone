@@ -2,6 +2,7 @@
 
 require 'base64'
 require 'fileutils'
+require 'match'
 require 'securerandom'
 require 'tmpdir'
 
@@ -10,6 +11,16 @@ class IosSigning
   CERTIFICATE_PASSWORD = 'IOS_CERTIFICATE_PASSWORD'
   MOBILE_PROVISION = 'IOS_MOBILE_PROVISION'
   CERTIFICATE_FILE = 'certificate.p12'
+  PROFILE_TYPE = 'appstore'
+  PLATFORM = 'ios'
+
+  def self.profile_variable(app_identifier)
+    Match::Utils.environment_variable_name_profile_path(
+      app_identifier: app_identifier,
+      type: PROFILE_TYPE,
+      platform: PLATFORM,
+    )
+  end
 
   def initialize(keychain:, environment:, app_identifier:, variables: ENV)
     @keychain = keychain
@@ -19,7 +30,7 @@ class IosSigning
   end
 
   def export
-    profile = File.binread(@variables.fetch(profile_variable))
+    profile = File.binread(@variables.fetch(self.class.profile_variable(@app_identifier)))
     password = SecureRandom.hex
     certificate = export_certificate(password)
 
@@ -29,10 +40,6 @@ class IosSigning
   end
 
   private
-
-  def profile_variable
-    "sigh_#{@app_identifier}_appstore_profile-path"
-  end
 
   def export_certificate(password)
     directory = Dir.mktmpdir

@@ -24,4 +24,8 @@ class Keychain
       log: false,
     )
   end
+
+  def delete
+    @runner.call('security', 'delete-keychain', @path, log: true)
+  end
 end

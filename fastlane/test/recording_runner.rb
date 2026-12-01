@@ -6,21 +6,26 @@ class RecordingRunner
 
   attr_reader :calls
 
-  def initialize(identities: '', certificate: 'certificate', failure: nil)
-    @identities = identities
-    @certificate = certificate
-    @failure = failure
+  def self.writing(content)
+    lambda do |command|
+      File.binwrite(command[command.index(OUTPUT_FLAG) + 1], content)
+      ''
+    end
+  end
+
+  def initialize(*responses)
+    @responses = responses
     @calls = []
   end
 
   def call(*command, log:)
     @calls << Call.new(command: command, log: log)
-    raise @failure if @failure
+    raise "Unexpected command #{command.inspect}" if @responses.empty?
 
-    return @identities if command[1] == 'find-identity'
+    response = @responses.shift
+    raise response if response.is_a?(Exception)
 
-    File.binwrite(command[command.index(OUTPUT_FLAG) + 1], @certificate)
-    ''
+    response.respond_to?(:call) ? response.call(command) : response
   end
 
   def logged
