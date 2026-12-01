@@ -36,32 +36,69 @@ run() {
   bash "$script" "$@" > /dev/null 2>&1
 }
 
-if ! run "$tip" origin/main; then
+status_of() {
+  local status=0
+  run "$@" || status=$?
+  echo "$status"
+}
+
+main=refs/remotes/origin/main
+
+if ! run "$tip" "$main"; then
   fail "the tip of main was refused"
 fi
 
-if ! run "$merged" origin/main; then
+if ! run "$merged" "$main"; then
   fail "an older commit on main was refused"
 fi
 
-if run "$unmerged" origin/main; then
+if ! run "$tip" refs/heads/main; then
+  fail "a local branch ref was refused"
+fi
+
+if run "$unmerged" "$main"; then
   fail "a commit that is not on main was accepted"
 fi
 
-if run "$(git rev-parse v1.2.3)" origin/main; then
+if run "$(git rev-parse v1.2.3)" "$main"; then
   fail "a tag on an unmerged commit was accepted"
 fi
 
-if run "$tip" origin/missing; then
+if run "$tip" refs/remotes/origin/missing; then
   fail "a branch that was never fetched was accepted"
 fi
 
-if run 0000000000000000000000000000000000000000 origin/main; then
+if run 0000000000000000000000000000000000000000 "$main"; then
   fail "a commit that does not exist was accepted"
 fi
 
-status=0
-bash "$script" "$tip" > /dev/null 2>&1 || status=$?
+git tag origin/main "$unmerged"
+
+if run "$unmerged" "$main"; then
+  fail "a tag named origin/main on an unmerged commit shadowed the remote branch"
+fi
+
+status=$(status_of "$unmerged" origin/main)
+if [[ $status -ne 2 ]]; then
+  fail "a short branch name exited $status, expected 2"
+fi
+
+status=$(status_of "$unmerged" refs/tags/origin/main)
+if [[ $status -ne 2 ]]; then
+  fail "a tag ref given as the branch exited $status, expected 2"
+fi
+
+status=$(status_of "${tip:0:12}" "$main")
+if [[ $status -ne 2 ]]; then
+  fail "an abbreviated commit exited $status, expected 2"
+fi
+
+status=$(status_of v1.2.3 "$main")
+if [[ $status -ne 2 ]]; then
+  fail "a tag name given as the commit exited $status, expected 2"
+fi
+
+status=$(status_of "$tip")
 if [[ $status -ne 2 ]]; then
   fail "a missing argument exited $status, expected 2"
 fi

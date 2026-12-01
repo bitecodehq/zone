@@ -39,7 +39,7 @@ jobs:
         # The checkout is the unverified tag, so run the check from the workflow's own commit.
         run: |
           git show "$GITHUB_SHA:.github/scripts/check-release-ancestry.sh" > "$RUNNER_TEMP/check-release-ancestry.sh"
-          bash "$RUNNER_TEMP/check-release-ancestry.sh" "$SHA" origin/main
+          bash "$RUNNER_TEMP/check-release-ancestry.sh" "$SHA" refs/remotes/origin/main
       - name: Hold the assets in a draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
