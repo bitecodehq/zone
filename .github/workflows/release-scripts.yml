@@ -36,3 +36,5 @@ jobs:
         run: bash .github/scripts/test-package-linux.sh
       - name: Verify the draft release guard
         run: bash .github/scripts/test-draft-release.sh
+      - name: Verify the mobile publishing check
+        run: bash .github/scripts/test-mobile-readiness.sh
