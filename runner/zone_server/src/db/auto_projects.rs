@@ -1316,6 +1316,17 @@ pub async fn distinct_review_on_head(pool: &PgPool, task_id: Uuid, head: &str) -
     .await
 }
 
+/// Put a task on a named model, in a caller's transaction. A task without
+/// one runs on whatever its workspace would choose.
+async fn set_task_model(connection: &mut PgConnection, task_id: Uuid, model: &str) -> DbResult<()> {
+    sqlx::query("UPDATE tasks SET model_name = $2, updated_at = NOW() WHERE id = $1")
+        .bind(task_id)
+        .bind(model)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// A task the planner wrote, before it has an id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedTask {
@@ -1373,9 +1384,14 @@ pub async fn finalize(
     }
     let mut transaction = pool.begin().await?;
     super::actions::authorize(&mut transaction, workspace_id, actor, true).await?;
+    // The model the project's task runs use was chosen when the interview was
+    // opened and has been riding on the planner chat ever since; it is read
+    // here, under the same lock that stops one chat making two projects.
+    let mut task_model: Option<String> = None;
     if let Some(chat_id) = chat_id {
-        let bound: Option<Option<Uuid>> = sqlx::query_scalar(
-            "SELECT project_id FROM chats WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+        let bound: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "SELECT project_id, auto_task_model FROM chats \
+             WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
         )
         .bind(chat_id)
         .bind(workspace_id)
@@ -1383,15 +1399,19 @@ pub async fn finalize(
         .await?;
         match bound {
             None => return Err(invalid("Chat not found in this workspace")),
-            Some(Some(_)) => return Err(invalid("This chat has already created its project")),
-            Some(None) => {}
+            Some((Some(_), _)) => {
+                return Err(invalid("This chat has already created its project"));
+            }
+            Some((None, chosen)) => {
+                task_model = chosen.filter(|model| !model.trim().is_empty());
+            }
         }
     }
     super::projects::lock_order(&mut transaction, workspace_id).await?;
     let project_id: Uuid = sqlx::query_scalar(
         "INSERT INTO projects (name, description, workspace_id, status, auto, auto_actor_id, brief, \
-           github_repo_url, github_access_token, github_installation_id, \"position\") \
-         VALUES ($1, $2, $3, 'active', TRUE, $4, $5, $6, $7, $8, \
+           github_repo_url, github_access_token, github_installation_id, task_model, \"position\") \
+         VALUES ($1, $2, $3, 'active', TRUE, $4, $5, $6, $7, $8, $9, \
            COALESCE((SELECT MIN(\"position\") FROM projects WHERE workspace_id = $3), 1) - 1) \
          RETURNING id",
     )
@@ -1407,6 +1427,7 @@ pub async fn finalize(
             .as_ref()
             .and_then(|repository| repository.github_installation_id),
     )
+    .bind(task_model.as_deref())
     .fetch_one(&mut *transaction)
     .await?;
 
@@ -1432,6 +1453,9 @@ pub async fn finalize(
         .await
         .map_err(MutationError::into_database)?;
         set_kind(&mut transaction, created.id, project_id, task.kind, false).await?;
+        if let Some(model) = task_model.as_deref() {
+            set_task_model(&mut transaction, created.id, model).await?;
+        }
         task_ids.push(created.id);
     }
     for (task, id) in plan.tasks.iter().zip(&task_ids) {
@@ -1505,6 +1529,17 @@ pub async fn insert_auto_task(
     .await
     .map_err(MutationError::into_database)?;
     set_kind(&mut transaction, created.id, project_id, kind, true).await?;
+    // A task the driver adds runs on the model the project was started with,
+    // so a fix for a merged change is written by the same model that wrote it.
+    let chosen =
+        sqlx::query_scalar::<_, Option<String>>("SELECT task_model FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .flatten();
+    if let Some(model) = chosen.as_deref().filter(|model| !model.trim().is_empty()) {
+        set_task_model(&mut transaction, created.id, model).await?;
+    }
     if kind == Kind::Ci {
         sqlx::query(
             "UPDATE tasks t SET dependencies = \
@@ -1976,6 +2011,120 @@ mod tests {
             project.github_repo_url.as_deref(),
             Some("https://github.com/acme/widgets")
         );
+    }
+
+    /// The model chosen when the interview was opened rides on the planner
+    /// chat and lands on the project, on every task the plan names, and on
+    /// every task the driver adds afterwards -- so one project's work is
+    /// written throughout by the model the person asked for.
+    #[tokio::test]
+    async fn finalize_puts_the_interviews_task_model_on_the_project_and_its_tasks() {
+        let seed = Project::new(1).await;
+        let pool = seed.pool.clone();
+        let chat = crate::db::chats::create_purposed_chat(
+            &pool,
+            seed.workspace,
+            "Plan: a shop",
+            crate::services::stages::AUTO,
+            crate::db::chats::ChatPurpose::ProjectPlanner,
+            None,
+            true,
+        )
+        .await
+        .expect("a planner chat");
+        crate::db::chats::set_interview_choices(
+            &pool,
+            chat.id,
+            abnegate_llm::ReasoningEffort::High,
+            Some("devstral"),
+        )
+        .await
+        .expect("the interview's choices");
+
+        let finalized = finalize(
+            &pool,
+            seed.workspace,
+            seed.actor,
+            Some(chat.id),
+            Origin::Member,
+            &ProjectPlan {
+                name: "Shop",
+                description: None,
+                repository: None,
+                brief: &json!({}),
+                tasks: &[PlannedTask {
+                    kind: Kind::Feature,
+                    title: "Ship the cart".into(),
+                    description: "Ships a change.".into(),
+                    acceptance_criteria: None,
+                    depends_on: Vec::new(),
+                    priority: None,
+                }],
+            },
+        )
+        .await
+        .expect("the project");
+
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT task_model FROM projects WHERE id = $1")
+                .bind(finalized.project_id)
+                .fetch_one(&pool)
+                .await
+                .expect("the project's task model");
+        assert_eq!(stored.as_deref(), Some("devstral"));
+        for task in &finalized.task_ids {
+            let model: Option<String> =
+                sqlx::query_scalar("SELECT model_name FROM tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the task's model");
+            assert_eq!(model.as_deref(), Some("devstral"), "every planned task");
+        }
+
+        let added = insert_auto_task(
+            &pool,
+            None,
+            finalized.project_id,
+            seed.workspace,
+            seed.actor,
+            Kind::Fix,
+            "Fix the failed job",
+            "The deploy workflow failed after the merge.",
+            None,
+        )
+        .await
+        .expect("a task the driver added");
+        let model: Option<String> =
+            sqlx::query_scalar("SELECT model_name FROM tasks WHERE id = $1")
+                .bind(added)
+                .fetch_one(&pool)
+                .await
+                .expect("the added task's model");
+        assert_eq!(model.as_deref(), Some("devstral"), "and one added later");
+    }
+
+    /// An interview opened without a task model leaves those runs where they
+    /// were: on whatever the workspace would choose for them.
+    #[tokio::test]
+    async fn finalize_leaves_the_tasks_model_unset_when_no_one_chose_one() {
+        let seed = Project::new(1).await;
+
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT task_model FROM projects WHERE id = $1")
+                .bind(seed.id)
+                .fetch_one(&seed.pool)
+                .await
+                .expect("the project's task model");
+
+        assert_eq!(stored, None);
+        let model: Option<String> =
+            sqlx::query_scalar("SELECT model_name FROM tasks WHERE id = $1")
+                .bind(seed.tasks[0])
+                .fetch_one(&seed.pool)
+                .await
+                .expect("the task's model");
+        assert_eq!(model, None);
     }
 
     const PULL: &str = "https://github.com/acme/shop/pull/7";

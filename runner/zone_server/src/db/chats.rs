@@ -885,6 +885,31 @@ pub async fn create_purposed_chat(
         .ok_or_else(|| sqlx::Error::RowNotFound)
 }
 
+/// Record what an auto project's interview was opened with.
+///
+/// The effort is the planner chat's own, as any chat's is. The task model is
+/// not the planner's: it is the model the project's task runs will use, which
+/// the chat only carries until `finalize_project` reads it out and writes it
+/// on to the project and its tasks. `None` leaves those runs on whatever the
+/// workspace would choose for them.
+pub async fn set_interview_choices(
+    pool: &PgPool,
+    chat_id: Uuid,
+    reasoning_effort: ReasoningEffort,
+    task_model: Option<&str>,
+) -> DbResult<()> {
+    sqlx::query(
+        "UPDATE chats SET reasoning_effort = $2, auto_task_model = $3, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(chat_id)
+    .bind(reasoning_effort.as_str())
+    .bind(task_model)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Bind a chat to the project it produced, once: a chat that already has one
 /// keeps it.
 pub async fn attach_project(pool: &PgPool, chat_id: Uuid, project_id: Uuid) -> DbResult<bool> {

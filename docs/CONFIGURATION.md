@@ -2556,6 +2556,10 @@ On Claude Code, an auto project's runs, reviews and summaries run with no one wa
 - **Default**: `5` (0–50)
 - **Description**: Fix tasks the driver may add to one project for jobs that failed after a merge.
 
+### `ZONE_AUTO_BRIEF_CHARS`
+- **Default**: `16000` (1000–200000)
+- **Description**: Characters of the project's brief that go into every task run's prompt, and into every review of one. The brief is what the interview settled, so a detailed plan is worth carrying; it is carried once per run, which is where raising this is paid for. A brief longer than the budget is cut with the cut named. The brief the interview *opens* with is bounded separately and far more loosely, by the auto project endpoint itself.
+
 ---
 
 ## 🧪 Task evaluation

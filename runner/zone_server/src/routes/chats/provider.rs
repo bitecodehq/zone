@@ -159,7 +159,7 @@ pub async fn choose(
 /// The choice `provider` and `model` make for a chat in the workspace `asked`
 /// names, checked against what the workspace can use and what its agent policy
 /// allows, with a denial audited. No provider follows the workspace.
-pub(super) async fn chosen(
+pub(crate) async fn chosen(
     state: &AppState,
     asked: Asked,
     provider: Option<&str>,
@@ -214,7 +214,7 @@ fn governing(loaded: &Result<Option<Effective>, Denial>) -> Result<Option<&Effec
     }
 }
 
-pub(super) fn refused(refusal: Refusal) -> Response {
+pub(crate) fn refused(refusal: Refusal) -> Response {
     let status = match refusal {
         Refusal::Unavailable(..) => StatusCode::CONFLICT,
         Refusal::Unreadable => StatusCode::INTERNAL_SERVER_ERROR,

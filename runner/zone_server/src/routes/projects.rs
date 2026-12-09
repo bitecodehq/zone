@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use abnegate_llm::ReasoningEffort;
 use abnegate_secret::REDACTED;
 use abnegate_secret::SecretValue;
 use abnegate_secret::encrypt_value;
@@ -23,7 +24,7 @@ use crate::db::github_installations::{self, InstallationStatus, InstallationSumm
 use crate::db::projects::{self, LinkError, NewProject, ProjectRow, Reorder};
 use crate::db::{auto_projects, chats, sources, sync_config, tasks, workspace_members};
 use crate::error::ServerError;
-use crate::routes::chats::unleased;
+use crate::routes::chats::{provider, unleased};
 use crate::routes::policy::asked::Asked;
 use crate::services::fleet;
 use crate::services::model::Model;
@@ -347,11 +348,24 @@ impl fmt::Debug for LinkGitHubRequest {
     }
 }
 
-/// Start an auto project: the brief the interview opens with.
+/// Start an auto project: the brief the interview opens with, and what runs it.
 #[derive(Debug, Deserialize)]
 pub struct AutoProjectRequest {
     brief: String,
     model_name: Option<String>,
+    /// The provider the interview runs on, in place of the workspace's. The
+    /// model it answers with is `provider_model`; with neither, the planner
+    /// chat follows its workspace the way any new chat does.
+    provider: Option<String>,
+    provider_model: Option<String>,
+    /// How hard the interview reasons. Omitted leaves it automatic.
+    reasoning_effort: Option<ReasoningEffort>,
+    /// The model every task run of the project uses. Omitted leaves those
+    /// runs on whatever the workspace would choose for them, which is what
+    /// happened before this could be asked for; it is deliberately separate
+    /// from the interview's model, since planning and implementing are not
+    /// the same job.
+    task_model: Option<String>,
 }
 
 /// The answer refusing an auto project when fleet policy would refuse this runner the planner
@@ -387,7 +401,12 @@ pub struct AutoProjectResponse {
 }
 
 /// Characters a brief may carry.
-const BRIEF_CHARS: usize = 8_000;
+///
+/// The brief is the interview's first message, so this is a message's bound
+/// rather than a plan's: a long plan pasted in whole is the point of the
+/// field. What survives into each task run is bounded separately, by
+/// [`crate::config::AutoProjectConfig::brief_chars`].
+const BRIEF_CHARS: usize = 100_000;
 /// Characters of the brief that name the planner chat.
 const BRIEF_TITLE_CHARS: usize = 72;
 
@@ -421,22 +440,59 @@ pub async fn start_auto(
         .filter(|model| !model.is_empty())
         .unwrap_or(crate::services::stages::AUTO)
         .to_string();
-    let route = Route::for_workspace(&state, workspace_id).await;
+    let task_model = request
+        .task_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !crate::services::stages::is_auto(model))
+        .map(str::to_string);
+    let asked = Asked {
+        workspace: workspace_id,
+        actor: Some(user_id),
+        subject: Subject::Workspace(workspace_id),
+    };
+    // A chosen provider is checked against what the workspace may use and what
+    // its policy allows before anything is created, so a refusal costs no
+    // chat; with none, the planner chat follows its workspace as every other
+    // chat does.
+    let choice = match provider::chosen(
+        &state,
+        asked,
+        request
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+        request.provider_model.as_deref(),
+    )
+    .await
+    {
+        Ok(choice) => choice,
+        Err(refusal) => return Ok(provider::refused(refusal)),
+    };
+    let route = Route::for_choice(&state, workspace_id, choice.clone()).await;
     if let Err(denial) = route.precheck(Some(&model)).await {
-        let asked = Asked {
-            workspace: workspace_id,
-            actor: Some(user_id),
-            subject: Subject::Workspace(workspace_id),
-        };
         return Ok(asked.refuse(&state, denial, Some(&model)).await);
+    }
+    if let Some(task_model) = task_model.as_deref() {
+        let tasks = match &choice {
+            Some(_) => Route::preview_workspace(&state, workspace_id).await,
+            None => route.clone(),
+        };
+        if let Err(denial) = tasks.precheck(Some(task_model)).await {
+            return Ok(asked.refuse(&state, denial, Some(task_model)).await);
+        }
     }
     let endpoint = route
         .into_endpoint()
         .map_err(|unusable| ServerError::Conflict(unusable.to_string()))?;
-    if Model::profile_on(endpoint.origin(), &state.config().ollama_host, &model)
-        .await
-        .completion
-        == Some(false)
+    // Choosing a provider already checked that it runs the named model, so
+    // only the workspace's own catalog is asked about here.
+    if choice.is_none()
+        && Model::profile_on(endpoint.origin(), &state.config().ollama_host, &model)
+            .await
+            .completion
+            == Some(false)
     {
         return Err(ServerError::BadRequest(
             crate::services::model::UNSUPPORTED.to_string(),
@@ -463,6 +519,16 @@ pub async fn start_auto(
     )
     .await?;
     let chat_id = chat.id;
+    if let Some(choice) = &choice {
+        chats::provider::set(state.db(), chat_id, Some(choice)).await?;
+    }
+    chats::set_interview_choices(
+        state.db(),
+        chat_id,
+        request.reasoning_effort.unwrap_or(ReasoningEffort::Auto),
+        task_model.as_deref(),
+    )
+    .await?;
     let brief = brief.to_string();
     let turn_state = state.clone();
     tokio::spawn(async move {

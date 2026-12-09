@@ -812,6 +812,7 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
             ReviewRequest {
                 task: Assignment::from(&step.row),
                 brief: step.drive.project.brief.as_ref(),
+                brief_chars: step.drive.config.brief_chars,
                 pull: &pull,
                 diff: diff.to_string(),
                 files,

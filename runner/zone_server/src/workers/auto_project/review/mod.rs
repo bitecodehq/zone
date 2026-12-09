@@ -132,6 +132,9 @@ fn unreachable(error: &abnegate_llm::Error) -> bool {
 pub struct ReviewRequest<'a> {
     pub task: Assignment<'a>,
     pub brief: Option<&'a Value>,
+    /// Characters of the brief the review prompt may carry; see
+    /// [`crate::config::AutoProjectConfig::brief_chars`].
+    pub brief_chars: usize,
     pub pull: &'a PullRequestDetail,
     pub diff: String,
     pub files: Vec<ChangedFile>,
@@ -178,6 +181,7 @@ pub async fn run(
         Message::user(prompt::user(
             &request.task,
             request.brief,
+            request.brief_chars,
             request.pull,
             &request.diff,
             request.open,
@@ -346,6 +350,7 @@ mod tests {
         ReviewRequest {
             task: Assignment::from(task),
             brief: None,
+            brief_chars: crate::workers::auto_project::guidance::BRIEF_CHARS,
             pull,
             diff: DIFF.to_string(),
             files: Vec::new(),

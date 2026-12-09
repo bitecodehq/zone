@@ -1,6 +1,6 @@
 //! Chat endpoints
 
-pub(super) mod provider;
+pub(crate) mod provider;
 pub(super) mod pull_requests;
 mod snippet;
 pub(super) mod subagents;

@@ -860,6 +860,7 @@ export default function ProjectsPage() {
       <AutoProjectModal
         isOpen={showAutoModal}
         onClose={() => setShowAutoModal(false)}
+        workspaceId={workspaceId ?? null}
         start={(request) => {
           if (!workspaceId) {
             return Promise.reject(new Error('Select a workspace first'));

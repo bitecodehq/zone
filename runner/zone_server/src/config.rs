@@ -903,6 +903,10 @@ pub struct AutoProjectConfig {
     pub post_merge_secs: u64,
     /// Fix tasks the driver may add to one project for jobs that failed after a merge.
     pub max_fix_tasks: u32,
+    /// Characters of the project's brief that go into every run's prompt.
+    /// A long brief is worth its tokens only once per run, so this is the
+    /// one place the cost of a detailed plan is paid.
+    pub brief_chars: usize,
 }
 
 impl Default for AutoProjectConfig {
@@ -926,6 +930,7 @@ impl Default for AutoProjectConfig {
             delete_branch: true,
             post_merge_secs: 1800,
             max_fix_tasks: 5,
+            brief_chars: 16_000,
         }
     }
 }
@@ -951,6 +956,7 @@ impl AutoProjectConfig {
             delete_branch: env_truthy("ZONE_AUTO_DELETE_BRANCH", true),
             post_merge_secs: env_u64("ZONE_AUTO_POST_MERGE_SECS", 1800, 0, 86_400),
             max_fix_tasks: env_u64("ZONE_AUTO_MAX_FIX_TASKS", 5, 0, 50) as u32,
+            brief_chars: env_u64("ZONE_AUTO_BRIEF_CHARS", 16_000, 1_000, 200_000) as usize,
         }
     }
 
