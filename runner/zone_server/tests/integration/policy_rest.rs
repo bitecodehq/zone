@@ -279,10 +279,15 @@ impl Fixture {
     }
 
     async fn plan(&self, model: &str) -> TestResponse {
+        self.plan_with(json!({ "brief": "Plan a small landing page", "model_name": model }))
+            .await
+    }
+
+    async fn plan_with(&self, request: Value) -> TestResponse {
         self.client
             .post_json_auth(
                 &format!("/api/workspaces/{}/projects/auto", self.workspace),
-                &json!({ "brief": "Plan a small landing page", "model_name": model }),
+                &request,
                 self.token(),
             )
             .await
@@ -656,6 +661,94 @@ async fn a_chat_choosing_a_denied_provider_or_model_is_refused_and_audited() {
         assert_eq!(audit.actor_id, Some(fixture.owner.id));
         assert_eq!(audit.organization_id, Some(fixture.organization));
     }
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_interview_on_a_chosen_provider_or_task_model_the_policy_denies_is_refused_and_audited()
+{
+    let fixture = Fixture::new().await;
+    fixture.license().await;
+    fixture.save_openai().await;
+    let before = fixture.chats().await;
+    fixture.restrict(json!({ "models": [FAST] })).await;
+
+    refused(
+        &fixture
+            .plan_with(json!({
+                "brief": "Plan a small landing page",
+                "provider": "openai",
+                "provider_model": REASONING,
+            }))
+            .await,
+        MODEL_DENIED,
+        "interviewing on a chosen provider's denied model",
+    );
+    refused(
+        &fixture
+            .plan_with(json!({
+                "brief": "Plan a small landing page",
+                "task_model": REASONING,
+            }))
+            .await,
+        MODEL_DENIED,
+        "naming a denied model for the project's tasks",
+    );
+
+    fixture
+        .restrict(json!({ "providers": ["anthropic"], "agents": [] }))
+        .await;
+    refused(
+        &fixture
+            .plan_with(json!({
+                "brief": "Plan a small landing page",
+                "provider": "openai",
+                "provider_model": FAST,
+            }))
+            .await,
+        PROVIDER_DENIED,
+        "interviewing on a chosen provider the policy denies",
+    );
+    refused(
+        &fixture
+            .plan_with(json!({
+                "brief": "Plan a small landing page",
+                "provider": "claude_code",
+            }))
+            .await,
+        AGENT_DENIED,
+        "interviewing on a chosen agent the policy denies",
+    );
+    assert_eq!(
+        fixture.chats().await,
+        before,
+        "no refused interview opened a chat"
+    );
+
+    let audits = fixture.audits().await;
+    let denials: Vec<(&str, Value)> = audits.iter().map(denial).collect();
+    assert_eq!(
+        denials,
+        [
+            (
+                WORKSPACE,
+                json!({ "code": MODEL_DENIED, "detail": REASONING })
+            ),
+            (
+                WORKSPACE,
+                json!({ "code": MODEL_DENIED, "detail": REASONING })
+            ),
+            (
+                WORKSPACE,
+                json!({ "code": PROVIDER_DENIED, "detail": "openai" })
+            ),
+            (
+                WORKSPACE,
+                json!({ "code": AGENT_DENIED, "detail": "claude_code" })
+            ),
+        ],
+        "every refusal is audited as a denied turn"
+    );
     fixture.cleanup().await;
 }
 
