@@ -44,11 +44,21 @@ const anthropic: ChatProviderOffer = {
   requires_model: false,
 };
 
+const openai: ChatProviderOffer = {
+  provider: 'openai',
+  label: 'OpenAI',
+  usable: true,
+  reason: null,
+  models: [{ name: 'gpt-4o', label: 'GPT-4o', efforts: ['auto'] }],
+  efforts: ['auto'],
+  requires_model: true,
+};
+
 beforeEach(() => {
   mockGetWorkspaceChatProviders.mockReset();
   mockGetWorkspaceChatProviders.mockResolvedValue({
     default: selfHosted,
-    providers: [selfHosted, anthropic],
+    providers: [selfHosted, anthropic, openai],
   } as WorkspaceChatProviders);
 });
 
@@ -202,6 +212,38 @@ describe('AutoProjectModal', () => {
       provider_model: 'claude-opus-5',
       reasoning_effort: 'max',
       task_model: 'devstral',
+    });
+  });
+
+  it('names a model for a provider that must be given one', async () => {
+    const start = mock(() => Promise.resolve({ chat_id: 'chat-9' }));
+    const onStarted = mock(() => {});
+    render(
+      <AutoProjectModal
+        isOpen
+        onClose={() => {}}
+        workspaceId="ws-1"
+        start={start}
+        onStarted={onStarted}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('combobox', { name: 'Interview provider' })).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByTestId('auto-project-brief'), {
+      target: { value: 'A habit tracker' },
+    });
+    chooseSelect('Interview provider', 'OpenAI');
+    fireEvent.click(screen.getByRole('button', { name: 'Start the interview' }));
+
+    await waitFor(() => {
+      expect(onStarted).toHaveBeenCalledWith('chat-9');
+    });
+    expect(start).toHaveBeenCalledWith({
+      brief: 'A habit tracker',
+      provider: 'openai',
+      provider_model: 'gpt-4o',
     });
   });
 

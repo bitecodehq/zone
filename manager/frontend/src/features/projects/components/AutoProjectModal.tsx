@@ -77,12 +77,13 @@ export function AutoProjectModal({
 
   const chooseProvider = (value: string) => {
     setProvider(value);
-    setModel(AUTO_MODEL);
     const next =
       value === DEFAULT_PROVIDER
         ? providers?.default
         : providers?.providers.find((candidate) => candidate.provider === value);
-    setEffort(keepEffort(effort, next ? effortsFor(next, null) : []));
+    const first = next?.requires_model ? next.models[0]?.name : undefined;
+    setModel(first ?? AUTO_MODEL);
+    setEffort(keepEffort(effort, next ? effortsFor(next, first ?? null) : []));
   };
 
   const chooseModel = (value: string) => {
