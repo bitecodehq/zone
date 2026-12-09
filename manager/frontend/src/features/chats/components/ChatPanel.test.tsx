@@ -303,6 +303,33 @@ describe('ChatPanel', () => {
     ).toBeInTheDocument();
   });
 
+  it('names the panel for assistive technology without repeating its boxes as visible text', () => {
+    renderPanel({ tasks: [TASK] });
+
+    const aside = screen.getByRole('complementary', {
+      name: 'Changes, agents, tasks, media and sources',
+    });
+    expect(within(aside).queryByText('Changes, agents, tasks, media and sources')).toBeNull();
+  });
+
+  it('keeps the phone sheet named while its title is only read aloud', async () => {
+    const restore = phone();
+    try {
+      renderPanel({ tasks: [TASK] });
+      fireEvent.click(
+        screen.getByRole('button', { name: /^Changes, agents, tasks, media and sources: / })
+      );
+      const sheet = await screen.findByRole('dialog', {
+        name: 'Changes, agents, tasks, media and sources',
+      });
+      expect(within(sheet).getByText('Changes, agents, tasks, media and sources')).toHaveClass(
+        'sr-only'
+      );
+    } finally {
+      restore();
+    }
+  });
+
   it('shows the tasks in the sheet on a phone', async () => {
     const restore = phone();
     try {

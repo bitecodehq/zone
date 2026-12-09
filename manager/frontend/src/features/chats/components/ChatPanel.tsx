@@ -298,7 +298,7 @@ export function ChatPanel({
               if (dragging.current) event.preventDefault();
             }}
           >
-            <DialogTitle className="chat-panel-sheet-title">{PANEL_LABEL}</DialogTitle>
+            <DialogTitle className="sr-only">{PANEL_LABEL}</DialogTitle>
             <DialogDescription className="sr-only">{summary}</DialogDescription>
             <div className="chat-panel-boxes">{boxes('sheet')}</div>
           </DialogContent>
@@ -342,7 +342,6 @@ export function ChatPanel({
             onDoubleClick={() => resize(PANEL_WIDTH.fallback, true)}
           />
           <div className="chat-panel-bar">
-            <span className="chat-panel-bar-title">{PANEL_LABEL}</span>
             <button
               type="button"
               ref={hide}
