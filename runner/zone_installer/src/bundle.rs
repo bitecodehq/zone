@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 const RELEASE: &str = "release";
 const DEPENDENCIES: &str = "node_modules";
+const TEST: &str = ".test.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -14,10 +15,7 @@ pub enum Verdict {
     Fail(PathBuf),
 }
 
-/// Compare the bundle's `index.html` with the sources it was built from.
-///
-/// A stale bundle fails a release build and only warns in any other profile.
-/// The path carried by the verdict is the most recently modified source.
+/// A stale verdict carries the most recently modified source.
 pub fn verdict(profile: &str, index: &Path, sources: &[PathBuf]) -> Verdict {
     match outdated(index, sources) {
         None => Verdict::Current,
@@ -49,7 +47,7 @@ fn visit(path: &Path, newest: &mut Option<(SystemTime, PathBuf)>) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || name == DEPENDENCIES {
+            if name.starts_with('.') || name == DEPENDENCIES || name.contains(TEST) {
                 continue;
             }
             visit(&entry.path(), newest);
@@ -154,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_dependencies_and_hidden_files_are_not_sources() {
+    fn installed_dependencies_hidden_files_and_tests_are_not_sources() {
         let root = tempfile::tempdir().unwrap();
         let index = root.path().join("bundle/index.html");
         let sources = root.path().join("src");
@@ -162,6 +160,7 @@ mod tests {
         write(&index, hours(2));
         write(&sources.join("node_modules/react/index.js"), hours(1));
         write(&sources.join(".DS_Store"), hours(1));
+        write(&sources.join("App.test.tsx"), hours(1));
 
         assert_eq!(verdict(RELEASE, &index, &[sources]), Verdict::Current);
     }
