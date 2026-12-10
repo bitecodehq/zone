@@ -60,12 +60,12 @@ use super::toolbox::SearchToolsTool;
 use super::toolbox::Toolbox;
 use super::toolbox::purpose;
 use crate::db::DbResult;
-use crate::db::chat_attached_sources;
 use crate::db::chat_sources;
 use crate::db::knowledge;
 use crate::db::mcp_servers;
 use crate::db::message_embeddings;
 use crate::db::projects;
+use crate::db::source_scope::SourceScope;
 use crate::db::sources;
 use crate::db::tasks::Origin;
 use crate::db::users;
@@ -1602,7 +1602,8 @@ impl Tool for SearchKnowledgeTool {
         "Search the workspace knowledge base (indexed documents, repositories and other connected \
          sources) for passages relevant to a query. Use this whenever the answer may depend on \
          the user's own content rather than general knowledge. When the person has attached \
-         sources to this chat, only those sources are searched."
+         sources to this chat, only those sources are searched; in a project's chat, its \
+         repository is searched beside the knowledge base."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1634,14 +1635,14 @@ impl Tool for SearchKnowledgeTool {
 }
 
 /// The filter a source search runs under: the workspace always, and the
-/// attached sources when the chat has any.
+/// sources the chat's scope confines it to.
 fn source_filters(
     workspace_id: Uuid,
-    attached: Option<Vec<Uuid>>,
+    sources: Option<Vec<Uuid>>,
 ) -> zone_context::embeddings::SearchFilters {
     zone_context::embeddings::SearchFilters {
         workspace_id: Some(workspace_id),
-        source_ids: attached,
+        source_ids: sources,
         categories: None,
         min_quality: None,
         since: None,
@@ -1659,7 +1660,7 @@ impl SearchKnowledgeTool {
         };
         let limit = limit_arg(&params);
         let observed_at = chrono::Utc::now().to_rfc3339();
-        let attached = chat_attached_sources::scope(ctx.state.db(), ctx.chat_id).await;
+        let scope = SourceScope::of(ctx.state.db(), ctx.chat_id).await;
 
         let embed_fut = async {
             match ctx.state.embedding_service() {
@@ -1682,7 +1683,7 @@ impl SearchKnowledgeTool {
             }
         };
         let keyword_fut = async {
-            if attached.is_some() {
+            if !scope.reads_knowledge() {
                 return Vec::new();
             }
             match knowledge::search_knowledge_keyword(
@@ -1707,7 +1708,10 @@ impl SearchKnowledgeTool {
         let ((query_embedding, mut degraded), keyword_hits) = tokio::join!(embed_fut, keyword_fut);
 
         let semantic_fut = async {
-            if let (Some(embedding), None) = (query_embedding.as_deref(), attached.as_ref()) {
+            if let Some(embedding) = query_embedding
+                .as_deref()
+                .filter(|_| scope.reads_knowledge())
+            {
                 match knowledge::search_knowledge_entries(
                     ctx.state.db(),
                     embedding,
@@ -1733,7 +1737,7 @@ impl SearchKnowledgeTool {
         };
         let source_fut = async {
             if let Some(context_service) = ctx.state.context_service() {
-                let filters = source_filters(ctx.workspace_id, attached.clone());
+                let filters = source_filters(ctx.workspace_id, scope.sources());
                 match context_service
                     .search_hybrid_with_embedding(
                         query,
@@ -1798,13 +1802,16 @@ impl SearchKnowledgeTool {
 
         let mut passages = interleave_passages(knowledge_passages, source_passages, limit);
         if passages.is_empty() {
-            return ToolResult::success(match attached {
-                Some(sources) => format!(
+            return ToolResult::success(match &scope {
+                SourceScope::Attached(sources) => format!(
                     "No passages in the {} source(s) attached to this chat matched that query. \
                      Detach them to search the whole workspace.",
                     sources.len()
                 ),
-                None => {
+                SourceScope::Project(_) => "No passages in this project's repository or the \
+                     workspace's knowledge base matched that query."
+                    .to_string(),
+                SourceScope::Workspace => {
                     "No passages in this workspace's knowledge base matched that query.".to_string()
                 }
             });

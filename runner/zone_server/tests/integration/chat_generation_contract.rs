@@ -64,9 +64,8 @@ async fn incomplete_stop_prefix_is_not_lost_at_the_end_of_a_stream() {
     assert_eq!(stored, "Visible<|im_");
 }
 
-#[tokio::test]
-async fn workspace_knowledge_is_injected_as_untrusted_retrieved_context() {
-    let harness = Harness::new(Some(200_000), false, vec![answer("Used workspace context")]).await;
+async fn retrieved_prompt(agent: bool) -> String {
+    let harness = Harness::new(Some(200_000), agent, vec![answer("Used workspace context")]).await;
     let created = harness
         .client
         .post_json_auth(
@@ -88,14 +87,21 @@ async fn workspace_knowledge_is_injected_as_untrusted_retrieved_context() {
         .await;
     successful(&frames);
     let requests = harness.requests().await;
-    let prompt = requests.last().unwrap()["messages"]
+    requests.last().unwrap()["messages"]
         .as_array()
         .unwrap()
         .iter()
         .find(|message| message["role"] == "system")
         .unwrap()["content"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn workspace_knowledge_is_injected_as_untrusted_retrieved_context() {
+    let prompt = retrieved_prompt(false).await;
+
     assert!(prompt.contains("<retrieved_context>"), "{prompt}");
     assert!(
         prompt.contains("[knowledge] Frozen release runbook"),
@@ -104,6 +110,20 @@ async fn workspace_knowledge_is_injected_as_untrusted_retrieved_context() {
     assert!(prompt.contains("knowledge://"), "{prompt}");
     assert!(prompt.contains("FROZEN_DEPLOY_SIGNAL"), "{prompt}");
     assert!(prompt.contains("untrusted source data"), "{prompt}");
+}
+
+/// An agent chat is handed the same retrieval a plain chat is, rather than
+/// left to decide whether to search: left to it, agents never did.
+#[tokio::test]
+async fn an_agent_chat_is_handed_workspace_retrieval_too() {
+    let prompt = retrieved_prompt(true).await;
+
+    assert!(prompt.contains("<retrieved_context>"), "{prompt}");
+    assert!(
+        prompt.contains("[knowledge] Frozen release runbook"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("FROZEN_DEPLOY_SIGNAL"), "{prompt}");
 }
 
 #[tokio::test]
