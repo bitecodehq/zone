@@ -1,5 +1,6 @@
 //! Zone client HTTP shell — frontend serving and API proxy.
 
+pub mod bundle;
 pub mod client;
 pub mod frontend;
 pub mod proxy;

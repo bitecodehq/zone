@@ -4,6 +4,23 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use bundle::Verdict;
+
+#[path = "../zone_installer/src/bundle.rs"]
+mod bundle;
+
+const CONSOLE_SOURCES: [&str; 9] = [
+    "manager/frontend/src",
+    "manager/frontend/public",
+    "manager/frontend/index.html",
+    "manager/frontend/package.json",
+    "manager/frontend/tsconfig.json",
+    "manager/frontend/vite.config.ts",
+    "packages/ui/src",
+    "packages/ui/package.json",
+    "bun.lock",
+];
+
 fn main() {
     tauri_build::build();
     embed_manager();
@@ -36,6 +53,8 @@ fn embed_manager() {
             );
         }
     }
+
+    check_freshness(&manifest, &src);
 
     let embedded = !files.is_empty();
     if !embedded {
@@ -74,6 +93,34 @@ fn embed_manager() {
     rust.push_str(&format!("pub const STAMP: &str = \"{stamp}\";\n"));
     rust.push_str(&format!("pub const EMBEDDED: bool = {embedded};\n"));
     fs::write(out.join("manager_files.rs"), rust).expect("write manager_files.rs");
+}
+
+fn check_freshness(manifest: &Path, bundle: &Path) {
+    let repository = manifest
+        .ancestors()
+        .nth(2)
+        .expect("zone_desktop sits two levels below the repository root");
+    let sources: Vec<PathBuf> = CONSOLE_SOURCES
+        .iter()
+        .map(|source| repository.join(source))
+        .collect();
+    for source in &sources {
+        println!("cargo:rerun-if-changed={}", source.display());
+    }
+
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let stale = |source: &Path| {
+        format!(
+            "The console bundle in {} is older than {}. Run make sync-tauri-ui to rebuild it.",
+            bundle.display(),
+            source.display()
+        )
+    };
+    match bundle::verdict(&profile, &bundle.join("index.html"), &sources) {
+        Verdict::Current => {}
+        Verdict::Warn(source) => println!("cargo:warning={}", stale(&source)),
+        Verdict::Fail(source) => panic!("{}", stale(&source)),
+    }
 }
 
 fn collect(dir: &Path, root: &Path, files: &mut Vec<(String, PathBuf)>) {
