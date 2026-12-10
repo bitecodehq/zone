@@ -1602,8 +1602,7 @@ impl Tool for SearchKnowledgeTool {
         "Search the workspace knowledge base (indexed documents, repositories and other connected \
          sources) for passages relevant to a query. Use this whenever the answer may depend on \
          the user's own content rather than general knowledge. When the person has attached \
-         sources to this chat, only those sources are searched; in a project's chat, its \
-         repository is searched beside the knowledge base."
+         sources to this chat, only those sources are searched."
     }
 
     fn parameters_schema(&self) -> Value {
