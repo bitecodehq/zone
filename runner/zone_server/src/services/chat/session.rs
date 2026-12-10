@@ -526,11 +526,7 @@ pub async fn build(
                 Some("Requested search results will be counted when retrieval completes.".into());
         }
     }
-    if matches!(mode, Mode::Preview) && agentic && mcp_pending(state, workspace).await {
-        incomplete = true;
-        reason = Some(MCP_PENDING.into());
-    }
-    if matches!(mode, Mode::Preview) && !agentic && chat.character.is_none() {
+    if matches!(mode, Mode::Preview) && chat.character.is_none() {
         let knowledge: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM knowledge_entries WHERE workspace_id=$1 AND is_active=TRUE ", not_memory!(), ")"))
             .bind(workspace).fetch_one(state.db()).await.map_err(|error|error.to_string())?;
         let sources = if state.context_service().is_some() {
@@ -550,6 +546,10 @@ pub async fn build(
                 "Workspace retrieval results will be counted when retrieval completes.".into(),
             );
         }
+    }
+    if matches!(mode, Mode::Preview) && agentic && mcp_pending(state, workspace).await {
+        incomplete = true;
+        reason = Some(MCP_PENDING.into());
     }
     if history.incomplete {
         reason = Some("Some legacy tool evidence was not retained in full.".into());

@@ -49,6 +49,7 @@ pub mod scim;
 pub mod sealing;
 pub mod seats;
 pub mod sessions;
+pub mod source_scope;
 pub mod sources;
 pub mod spend;
 pub mod sso;
