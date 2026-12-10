@@ -359,7 +359,7 @@ Desktop app (builds the manager frontend first):
 make desktop
 ```
 
-To build an installable `Zone.app`, sync the manager frontend into the client first so the binary embeds it; the app unpacks it into its data directory on launch:
+To build an installable `Zone.app`, sync the manager frontend into the client first so the binary embeds it; the app unpacks it into its data directory on launch. A release build fails when that copy is older than the console sources, so sync again after pulling or editing the console:
 
 ```bash
 make sync-tauri-ui

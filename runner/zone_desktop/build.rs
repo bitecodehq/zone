@@ -4,6 +4,23 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use bundle::Verdict;
+
+#[path = "../zone_installer/src/bundle.rs"]
+mod bundle;
+
+const CONSOLE_SOURCES: [&str; 9] = [
+    "manager/frontend/src",
+    "manager/frontend/public",
+    "manager/frontend/index.html",
+    "manager/frontend/package.json",
+    "manager/frontend/tsconfig.json",
+    "manager/frontend/vite.config.ts",
+    "packages/ui/src",
+    "packages/ui/package.json",
+    "bun.lock",
+];
+
 fn main() {
     tauri_build::build();
     embed_manager();
@@ -11,16 +28,16 @@ fn main() {
 
 fn embed_manager() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let src = manifest.join("manager");
+    let source = manifest.join("manager");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let copy_root = out.join("manager");
     let _ = fs::remove_dir_all(&copy_root);
     fs::create_dir_all(&copy_root).expect("manager embed dir");
-    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", source.display());
 
     let mut files = Vec::new();
-    if src.join("index.html").is_file() {
-        collect(&src, &src, &mut files);
+    if source.join("index.html").is_file() {
+        collect(&source, &source, &mut files);
         for path in files.iter().map(|(_, path)| path) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
@@ -28,14 +45,16 @@ fn embed_manager() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if matches!(target_os.as_str(), "android" | "ios") {
-        let html = fs::read_to_string(src.join("index.html")).unwrap_or_default();
+        let html = fs::read_to_string(source.join("index.html")).unwrap_or_default();
         if !html.contains("assets/") {
             panic!(
                 "Zone manager SPA is missing from {}. Run make sync-tauri-ui before building for {target_os}.",
-                src.display()
+                source.display()
             );
         }
     }
+
+    check_freshness(&manifest, &source);
 
     let embedded = !files.is_empty();
     if !embedded {
@@ -74,6 +93,38 @@ fn embed_manager() {
     rust.push_str(&format!("pub const STAMP: &str = \"{stamp}\";\n"));
     rust.push_str(&format!("pub const EMBEDDED: bool = {embedded};\n"));
     fs::write(out.join("manager_files.rs"), rust).expect("write manager_files.rs");
+}
+
+fn check_freshness(manifest: &Path, bundle: &Path) {
+    let index = bundle.join("index.html");
+    if !index.is_file() {
+        return;
+    }
+    let repository = manifest
+        .ancestors()
+        .nth(2)
+        .expect("zone_desktop sits two levels below the repository root");
+    let sources: Vec<PathBuf> = CONSOLE_SOURCES
+        .iter()
+        .map(|source| repository.join(source))
+        .collect();
+    for source in &sources {
+        println!("cargo:rerun-if-changed={}", source.display());
+    }
+
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let stale = |source: &Path| {
+        format!(
+            "The console bundle in {} is older than {}. Run make sync-tauri-ui to rebuild it.",
+            bundle.display(),
+            source.display()
+        )
+    };
+    match bundle::verdict(&profile, &index, &sources) {
+        Verdict::Current => {}
+        Verdict::Warn(source) => println!("cargo:warning={}", stale(&source)),
+        Verdict::Fail(source) => panic!("{}", stale(&source)),
+    }
 }
 
 fn collect(dir: &Path, root: &Path, files: &mut Vec<(String, PathBuf)>) {

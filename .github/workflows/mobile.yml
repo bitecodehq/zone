@@ -24,6 +24,7 @@ on:
       - Gemfile
       - Gemfile.lock
       - runner/zone_desktop/**
+      - runner/zone_installer/src/bundle.rs
       - scripts/patch-tauri-*.sh
       - scripts/tauri-android-main-activity.kt
   workflow_dispatch:
