@@ -444,9 +444,11 @@
 
 .chat-project {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: var(--ui-space-1-5);
   min-width: 0;
+  max-width: 60%;
 }
 
 .chat-project-open {
@@ -464,7 +466,7 @@
 .chat-project-select.ui-select-trigger {
   display: inline-flex;
   width: auto;
-  min-width: min-content;
+  min-width: 0;
   flex-shrink: 1;
   height: var(--ui-control-height-sm);
   justify-content: flex-start;
@@ -474,6 +476,12 @@
   font-size: var(--ui-text-xs);
   font-weight: 600;
   white-space: nowrap;
+}
+
+.chat-project-select.ui-select-trigger > span:not(.chat-header-select-label) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chat-project-select .ui-select-icon {
@@ -2129,6 +2137,10 @@
   }
 
   .chat-header-info h3 {
+    max-width: 100%;
+  }
+
+  .chat-project {
     max-width: 100%;
   }
 
