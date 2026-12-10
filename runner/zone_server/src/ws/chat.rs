@@ -280,6 +280,13 @@ async fn send_server(sender: &SharedSender, message: ServerMessage) -> bool {
         .is_ok()
 }
 
+fn access_recheck() -> tokio::time::Interval {
+    tokio::time::interval_at(
+        tokio::time::Instant::now() + AUTH_RECHECK_INTERVAL,
+        AUTH_RECHECK_INTERVAL,
+    )
+}
+
 async fn revoke(sender: &SharedSender) {
     let revoked = ServerMessage::Error {
         message: "Access revoked".to_string(),
@@ -2008,10 +2015,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, chat_id: Uuid) {
         return;
     }
 
-    // Setup state for message loop
     let mut consecutive_errors = 0;
     let mut last_client_activity = Instant::now();
-    let mut auth_interval = tokio::time::interval(AUTH_RECHECK_INTERVAL);
+    let mut auth_interval = access_recheck();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
     let mut message_count = 0;
     let mut rate_limit_window_start = Instant::now();
@@ -9029,6 +9035,22 @@ cat 'DIR/reply.jsonl'
         assert_eq!(elapsed_label(Duration::from_secs(59)), "59 s");
         assert_eq!(elapsed_label(Duration::from_secs(60)), "1 min");
         assert_eq!(elapsed_label(Duration::from_secs(7_259)), "120 min");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn access_is_not_rechecked_the_moment_a_connection_is_admitted() {
+        let mut recheck = access_recheck();
+        let early = AUTH_RECHECK_INTERVAL - Duration::from_millis(1);
+        assert!(
+            tokio::time::timeout(early, recheck.tick()).await.is_err(),
+            "admission has just checked access"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), recheck.tick())
+                .await
+                .is_ok(),
+            "access is rechecked once the interval has passed"
+        );
     }
 
     #[tokio::test(start_paused = true)]
