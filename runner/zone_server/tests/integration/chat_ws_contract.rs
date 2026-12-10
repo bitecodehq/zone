@@ -611,7 +611,7 @@ async fn an_approval_after_membership_revocation_is_refused() {
     assert_eq!(
         next_json(&mut socket).await,
         Some(json!({"type": "tool_approval_closed", "tool_call_id": "call_write"})),
-        "the connection's first recheck has passed before access is revoked"
+        "a member with access has the decision handled"
     );
 
     sqlx::query(
@@ -727,10 +727,8 @@ async fn periodic_authorization_recheck_disconnects_a_revoked_member() {
     .await
     .unwrap();
 
-    // The authorization interval's first tick fires as the socket opens, before
-    // the revocation above can land, so the second tick is the one that sees it.
-    // Stop a millisecond short and resume: SQLx keeps its own Tokio deadlines,
-    // so the query has to run on the real clock.
+    // Stop a millisecond short of the first recheck and resume: SQLx keeps its
+    // own Tokio deadlines, so the query has to run on the real clock.
     tokio::time::pause();
     tokio::time::advance(AUTH_RECHECK - Duration::from_millis(1)).await;
     tokio::time::resume();
