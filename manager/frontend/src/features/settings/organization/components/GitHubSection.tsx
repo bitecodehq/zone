@@ -1,5 +1,5 @@
 import { buttonVariants } from '@zone/ui';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { usePageRestore } from '../../../../shared/hooks';
 import { type GitHubApp, type GitHubInstallation, useGitHubConnection } from '../../../github';
@@ -67,6 +67,7 @@ export function GitHubSection({ organizationId, canManage }: GitHubSectionProps)
   const [failure, setFailure] = useState<string | null>(null);
   const [addingAccount, setAddingAccount] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<GitHubApp | null>(null);
   const [removedApps, setRemovedApps] = useState<GitHubApp[]>([]);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -82,6 +83,20 @@ export function GitHubSection({ organizationId, canManage }: GitHubSectionProps)
     returnFocus.current = false;
     (connectAnotherRef.current ?? headingRef.current)?.focus();
   });
+
+  // Asks GitHub what it holds now, which is the only way Zone hears about an
+  // installation finished outside the browser it started in.
+  const synchronize = useCallback(async (): Promise<void> => {
+    setFailure(null);
+    try {
+      await syncInstallations();
+      setNotice(OUTCOME_NOTICES[GitHubOutcome.Sync]);
+    } catch (syncFailure: unknown) {
+      setNotice(null);
+      setFailure(messageOf(syncFailure, "Couldn't refresh GitHub accounts"));
+      void refresh();
+    }
+  }, [refresh, syncInstallations]);
 
   useEffect(() => {
     if (outcome === null || handledOutcome.current) {
@@ -106,14 +121,8 @@ export function GitHubSection({ organizationId, canManage }: GitHubSectionProps)
     if (!canManage) {
       return;
     }
-    syncInstallations().then(
-      () => setNotice(OUTCOME_NOTICES[GitHubOutcome.Sync]),
-      (syncFailure: unknown) => {
-        setFailure(messageOf(syncFailure, "Couldn't refresh GitHub accounts"));
-        void refresh();
-      }
-    );
-  }, [outcome, canManage, refresh, syncInstallations, setSearchParams]);
+    void synchronize();
+  }, [outcome, canManage, synchronize, setSearchParams]);
 
   const installationsByApp = useMemo(() => groupByApp(installations), [installations]);
   const installationsOf = (app: GitHubApp) => installationsByApp.get(app.id) ?? NO_INSTALLATIONS;
@@ -132,6 +141,13 @@ export function GitHubSection({ organizationId, canManage }: GitHubSectionProps)
       setFailure(messageOf(installFailure, 'Failed to start the GitHub installation'));
       setInstallingId(null);
     }
+  };
+
+  const refreshAccounts = async () => {
+    setRefreshing(true);
+    setNotice(null);
+    await synchronize();
+    setRefreshing(false);
   };
 
   const remove = async (app: GitHubApp, uninstall: boolean) => {
@@ -198,9 +214,11 @@ export function GitHubSection({ organizationId, canManage }: GitHubSectionProps)
         apps={visibleApps}
         installationsOf={installationsOf}
         installingId={installingId}
+        refreshing={refreshing}
         addingAccount={addingAccount}
         connectAnotherRef={connectAnotherRef}
         onRetry={() => void refresh()}
+        onRefresh={() => void refreshAccounts()}
         onRegister={registerApp}
         onFinishInstalling={finishInstalling}
         onRemove={setRemoveTarget}
