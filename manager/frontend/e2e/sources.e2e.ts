@@ -668,10 +668,10 @@ test.describe('Sources Section', () => {
       const token = editor.getByLabel('Access Token');
       const footer = editor.locator('.source-details-actions');
       await expect(token).toBeAttached();
-      await page.locator('.page-body').evaluate((body) => {
-        const field = body.querySelector('#credentials')!.getBoundingClientRect();
-        const bar = body.querySelector('.source-details-actions')!.getBoundingClientRect();
-        body.scrollTop += field.top - bar.top - (bar.height - field.height) / 2;
+      await page.locator('.settings-content').evaluate((content) => {
+        const field = content.querySelector('#credentials')!.getBoundingClientRect();
+        const bar = content.querySelector('.source-details-actions')!.getBoundingClientRect();
+        content.scrollTop += field.top - bar.top - (bar.height - field.height) / 2;
       });
       const hidden = await token.boundingBox();
       const bar = await footer.boundingBox();

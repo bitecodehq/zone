@@ -310,10 +310,10 @@ test.describe('Settings on a 1280x720 laptop', () => {
 
   test('controls below the fold never grow the document past the viewport', async ({ page }) => {
     await open(page, screens[0]);
-    const body = page.locator('.page-body');
-    expect(await body.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(
-      true
-    );
+    const content = page.locator('.settings-content');
+    expect(
+      await content.evaluate((element) => element.scrollHeight > element.clientHeight)
+    ).toBe(true);
     expect(
       await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)
     ).toBe(0);
