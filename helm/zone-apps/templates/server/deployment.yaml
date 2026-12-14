@@ -3,6 +3,16 @@
 {{- $agentStateClaim := include "zone-apps.server.agentStateClaim" . }}
 {{- $sharedState := and $agentStateClaim (include "zone-apps.server.sharedState" .) }}
 {{- $probes := .Values.server.probes }}
+{{- $hostRoots := list }}
+{{- if .Values.server.hostRoot }}
+{{- $hostRoots = append $hostRoots .Values.server.hostRoot }}
+{{- end }}
+{{- range .Values.server.hostRoots }}
+{{- $hostRoots = append $hostRoots . }}
+{{- end }}
+{{- if gt (len $hostRoots) 4 }}
+{{- fail "server.hostRoot and server.hostRoots name more than the 4 host roots the manager mounts" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -101,11 +111,13 @@ spec:
               value: /app/clones
             - name: ZONE_CHAT_AGENT_CWD
               value: /app/workspace
-            {{- if .Values.server.hostRoot }}
-            - name: ZONE_HOST_ROOT
-              value: {{ .Values.server.hostRoot | quote }}
+            {{- if $hostRoots }}
             - name: ZONE_IN_CONTAINER
               value: "true"
+            {{- end }}
+            {{- range $index, $root := $hostRoots }}
+            - name: {{ if eq $index 0 }}ZONE_HOST_ROOT{{ else }}ZONE_HOST_ROOT_{{ add $index 1 }}{{ end }}
+              value: {{ $root | quote }}
             {{- end }}
             {{- with include "zone-apps.server.baseUrl" . }}
             - name: APP_BASE_URL
@@ -209,9 +221,9 @@ spec:
             - name: agent-state
               mountPath: /app/clones
               subPath: clones
-            {{- if .Values.server.hostRoot }}
-            - name: host
-              mountPath: /host
+            {{- range $index, $root := $hostRoots }}
+            - name: host-{{ add $index 1 }}
+              mountPath: {{ if eq $index 0 }}/host{{ else }}/host{{ add $index 1 }}{{ end }}
             {{- end }}
       {{- if not (kindIs "invalid" .Values.server.terminationGracePeriodSeconds) }}
       terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
@@ -238,10 +250,10 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
-        {{- if .Values.server.hostRoot }}
-        - name: host
+        {{- range $index, $root := $hostRoots }}
+        - name: host-{{ add $index 1 }}
           hostPath:
-            path: {{ .Values.server.hostRoot | quote }}
+            path: {{ $root | quote }}
             type: Directory
         {{- end }}
       {{- with .Values.nodeSelector }}

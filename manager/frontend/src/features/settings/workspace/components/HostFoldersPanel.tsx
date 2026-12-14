@@ -12,6 +12,7 @@ function emptyMounts(): HostMounts {
   return {
     in_container: false,
     host_root: null,
+    host_roots: [],
     container_root: null,
     ready: true,
     hint: '',
@@ -97,9 +98,8 @@ export default function HostFoldersPanel({
   };
 
   const info = mounts ?? emptyMounts();
-  const placeholder = info.host_root
-    ? `${info.host_root}/my-project`
-    : '/Users/you/Local/my-project';
+  const firstRoot = info.host_roots?.[0] ?? info.host_root;
+  const placeholder = firstRoot ? `${firstRoot}/my-project` : '/Users/you/Local/my-project';
 
   if (loading) {
     return <div className="host-folders-status">Loading host folders...</div>;
@@ -124,7 +124,7 @@ export default function HostFoldersPanel({
         <div className="section-row-copy">
           <h2 className="section-title">Host folders</h2>
           <p className="section-description">
-            Directories on this machine chat tools can read and write. Pick folders under the host
+            Directories on this machine chat tools can read and write. Pick folders under a host
             root; the first one that exists becomes the chat working directory.
           </p>
         </div>

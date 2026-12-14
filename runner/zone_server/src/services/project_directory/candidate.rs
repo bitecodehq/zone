@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::db::projects::ProjectRow;
 use crate::db::sources::{GITHUB, SourceRow};
 use crate::db::workspace_host_directories;
-use crate::host_mounts::{CONTAINER_ROOT, HostMounts, normalize};
+use crate::host_mounts::{HostMounts, normalize};
 use crate::state::AppState;
 
 const FILESYSTEM: &str = "filesystem";
@@ -147,7 +147,7 @@ fn text<'a>(config: &'a Value, keys: &[&str]) -> Option<&'a str> {
 fn folder(mounts: &HostMounts, path: &str) -> Option<PathBuf> {
     mounts.mapped_directory(path).ok().or_else(|| {
         let path = normalize(path).ok()?;
-        (mounts.in_container && path.starts_with(CONTAINER_ROOT) && path.is_dir()).then_some(path)
+        (mounts.is_container_path(&path) && path.is_dir()).then_some(path)
     })
 }
 
@@ -191,6 +191,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::host_mounts::Mount;
 
     fn source(kind: &str, config: Value) -> SourceRow {
         SourceRow {
@@ -227,7 +228,10 @@ mod tests {
         );
 
         let container = HostMounts {
-            host_root: Some(PathBuf::from("/Users/nobody")),
+            roots: vec![Mount {
+                host: PathBuf::from("/Users/nobody"),
+                container: "/host",
+            }],
             in_container: true,
         };
         assert_eq!(

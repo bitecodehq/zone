@@ -19,7 +19,10 @@ use super::common::ErrorResponse;
 #[derive(Debug, Serialize)]
 pub struct HostMountsResponse {
     pub in_container: bool,
+    /// The first root, which is what a placeholder reads from.
     pub host_root: Option<String>,
+    /// Every root this instance mounts, in the order the environment names them.
+    pub host_roots: Vec<String>,
     pub container_root: Option<&'static str>,
     pub ready: bool,
     pub hint: String,
@@ -27,12 +30,15 @@ pub struct HostMountsResponse {
 
 impl From<&HostMounts> for HostMountsResponse {
     fn from(mounts: &HostMounts) -> Self {
+        let host_roots: Vec<String> = mounts
+            .host_roots()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
         Self {
             in_container: mounts.in_container,
-            host_root: mounts
-                .host_root
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
+            host_root: host_roots.first().cloned(),
+            host_roots,
             container_root: mounts.container_root(),
             ready: mounts.ready(),
             hint: mounts.hint(),
@@ -84,7 +90,7 @@ fn refusal(error: MapError, mounts: &HostMounts, host: &str) -> impl IntoRespons
     (
         StatusCode::BAD_REQUEST,
         Json(ErrorResponse::with_code(
-            error.message(mounts.host_root.as_deref(), host),
+            error.message(&mounts.host_roots(), host),
             error.code(),
         )),
     )

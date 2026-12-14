@@ -317,6 +317,9 @@ services:
       - ZONE_CHAT_CONTEXT_TOKENS=${ZONE_CHAT_CONTEXT_TOKENS:-32768}
       - ZONE_CHAT_AGENT_CWD=${ZONE_CHAT_AGENT_CWD:-/app/workspace}
       - ZONE_HOST_ROOT=${ZONE_HOST_ROOT:-}
+      - ZONE_HOST_ROOT_2=${ZONE_HOST_ROOT_2:-}
+      - ZONE_HOST_ROOT_3=${ZONE_HOST_ROOT_3:-}
+      - ZONE_HOST_ROOT_4=${ZONE_HOST_ROOT_4:-}
       - ZONE_IN_CONTAINER=1
       - ZONE_LLM_BACKEND=${ZONE_LLM_BACKEND:-litellm}
       - ZONE_AGENT_STATE_DIR=/app/agent-state
@@ -489,7 +492,13 @@ services:
       - comfyui_models:/app/comfyui/models
       - ./comfyui/workflows:/app/comfyui/workflows:ro
       - ./comfyui/recipes:/app/comfyui/recipes:ro
+      # One mount per host root, in the order the manager reads them. A slot
+      # left unset mounts an empty directory, so nothing on the host is
+      # visible through it. Recreate the manager after changing any of them.
       - ${ZONE_HOST_ROOT:-./.zone/host-empty}:/host
+      - ${ZONE_HOST_ROOT_2:-./.zone/host-empty}:/host2
+      - ${ZONE_HOST_ROOT_3:-./.zone/host-empty}:/host3
+      - ${ZONE_HOST_ROOT_4:-./.zone/host-empty}:/host4
       # Read-only, and read only to list the MCP servers the coding agents on
       # this machine are configured with. Set ZONE_HOST_HOME to your home to
       # import them; left unset this is an empty directory.

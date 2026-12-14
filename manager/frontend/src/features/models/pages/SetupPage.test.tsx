@@ -200,6 +200,7 @@ describe('SetupPage', () => {
     mockGetHostMounts.mockResolvedValue({
       in_container: true,
       host_root: '/Users/jake/Local',
+      host_roots: ['/Users/jake/Local'],
       container_root: '/host',
       ready: true,
       hint: 'Folders must live under /Users/jake/Local.',
