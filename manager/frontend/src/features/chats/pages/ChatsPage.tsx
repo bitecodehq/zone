@@ -1059,12 +1059,10 @@ export default function ChatsPage() {
   };
 
   const toggleGroup = (key: string) => {
-    setCollapsedGroups((current) => {
-      const next = pruneCollapsedGroups(current, arranged, groupBy);
-      if (!next.delete(key)) next.add(key);
-      writeCollapsedChatGroups(next);
-      return next;
-    });
+    const next = pruneCollapsedGroups(collapsedGroups, arranged, groupBy);
+    if (!next.delete(key)) next.add(key);
+    writeCollapsedChatGroups(next);
+    setCollapsedGroups(next);
   };
 
   const handleSort = (value: string) => {
@@ -1360,7 +1358,7 @@ export default function ChatsPage() {
               arranged.map((group) => {
                 // An ungrouped list has one unlabeled group and no header to
                 // collapse it from, so it always shows.
-                const collapsed = group.label !== null && collapsedGroups.has(group.key);
+                const collapsed = group.label ? collapsedGroups.has(group.key) : false;
                 return (
                   <div
                     key={group.key}
