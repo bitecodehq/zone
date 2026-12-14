@@ -1246,6 +1246,29 @@ describe('ChatsPage', () => {
       expect(await screen.findByText('No messages yet')).toBeInTheDocument();
     });
 
+    it('focuses the composer of the chat it created so the first message can be typed', async () => {
+      const created = {
+        id: 'chat-fresh',
+        title: 'New chat',
+        model_name: 'auto',
+        archived: false,
+        agent_enabled: false,
+        created_at: '2024-01-05T00:00:00Z',
+        updated_at: '2024-01-05T00:00:00Z',
+      };
+      mockCreateChat.mockResolvedValueOnce(created);
+      mockClient.getChat.mockResolvedValue({ ...created, messages: [] });
+      renderChatsPage();
+
+      fireEvent.click((await screen.findAllByRole('button', { name: 'New chat' }))[0]);
+
+      await waitFor(() =>
+        expect(document.activeElement).toBe(
+          screen.getByPlaceholderText('Type a message, or drop a file...')
+        )
+      );
+    });
+
     it('repeats the settings of the chat created last, read afresh on the click', async () => {
       mockGetWorkspaceChatProviders.mockResolvedValue({
         default: selfHostedOffer,

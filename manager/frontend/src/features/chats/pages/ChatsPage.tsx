@@ -346,6 +346,10 @@ export default function ChatsPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const messageInputRef = useRef<HTMLTextAreaElement>(null);
+  // The chat `+` has just created, which is waiting on its first message: its
+  // composer takes focus as soon as the new chat is on screen.
+  const focusComposerFor = useRef<string | null>(null);
 
   // Only render a conversation that matches the current selection so a
   // previous chat never flashes in the main pane while the next one loads.
@@ -546,6 +550,12 @@ export default function ChatsPage() {
   }, [displayedChat?.id]);
 
   useEffect(() => {
+    if (!displayedChat || focusComposerFor.current !== displayedChat.id) return;
+    focusComposerFor.current = null;
+    messageInputRef.current?.focus();
+  }, [displayedChat]);
+
+  useEffect(() => {
     if (!linkedMessageId || !displayedChat) return;
     const node = document.getElementById(`chat-message-${linkedMessageId}`);
     node?.scrollIntoView({ block: 'center' });
@@ -605,6 +615,7 @@ export default function ChatsPage() {
       const chat = await createChat(
         newChatRequest(workspaceId, newChatSettings(providers, installed), providers, installed)
       );
+      focusComposerFor.current = chat.id;
       selectChat(chat.id);
     } catch (error) {
       setOperationError(error instanceof Error ? error.message : 'Failed to create chat');
@@ -1996,6 +2007,7 @@ export default function ChatsPage() {
                         </svg>
                       </button>
                       <textarea
+                        ref={messageInputRef}
                         placeholder="Type a message, or drop a file..."
                         value={messageInput}
                         onChange={(e) => setMessageInput(e.target.value)}
