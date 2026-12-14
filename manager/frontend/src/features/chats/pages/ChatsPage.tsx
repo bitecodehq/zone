@@ -113,8 +113,10 @@ import {
   offersContextOn,
   parseCharacterFile,
   parseCharacterText,
+  pruneCollapsedGroups,
   readAttachment,
   readChatFilter,
+  readCollapsedChatGroups,
   readChatGroupBy,
   readChatSort,
   reasoningOptions,
@@ -129,6 +131,7 @@ import {
   writeChatFilter,
   writeChatGroupBy,
   writeChatSort,
+  writeCollapsedChatGroups,
 } from '../utils';
 import './ChatsPage.css';
 
@@ -171,6 +174,7 @@ export default function ChatsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearchResults, setShowSearchResults] = useState(false);
   const [groupBy, setGroupBy] = useState(readChatGroupBy);
+  const [collapsedGroups, setCollapsedGroups] = useState(readCollapsedChatGroups);
   const [sort, setSort] = useState(readChatSort);
   const [filter, setFilter] = useState(readChatFilter);
   const {
@@ -1054,6 +1058,15 @@ export default function ChatsPage() {
     writeChatGroupBy(value);
   };
 
+  const toggleGroup = (key: string) => {
+    setCollapsedGroups((current) => {
+      const next = pruneCollapsedGroups(current, arranged, groupBy);
+      if (!next.delete(key)) next.add(key);
+      writeCollapsedChatGroups(next);
+      return next;
+    });
+  };
+
   const handleSort = (value: string) => {
     if (!isChatSort(value)) return;
     setSort(value);
@@ -1344,17 +1357,45 @@ export default function ChatsPage() {
                 }
               />
             ) : (
-              arranged.map((group) => (
-                <div
-                  key={group.key}
-                  className="chat-group"
-                  role="group"
-                  aria-label={group.label ?? undefined}
-                >
-                  {group.label ? <h2 className="chat-group-header">{group.label}</h2> : null}
-                  {group.chats.map(renderChatItem)}
-                </div>
-              ))
+              arranged.map((group) => {
+                // An ungrouped list has one unlabeled group and no header to
+                // collapse it from, so it always shows.
+                const collapsed = group.label !== null && collapsedGroups.has(group.key);
+                return (
+                  <div
+                    key={group.key}
+                    className="chat-group"
+                    role="group"
+                    aria-label={group.label ?? undefined}
+                  >
+                    {group.label ? (
+                      <h2 className="chat-group-header">
+                        <button
+                          type="button"
+                          className="chat-group-toggle"
+                          aria-expanded={!collapsed}
+                          aria-label={`${group.label}, ${group.chats.length}`}
+                          onClick={() => toggleGroup(group.key)}
+                        >
+                          <svg
+                            className="chat-group-chevron"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            aria-hidden="true"
+                          >
+                            <path d="m9 6 6 6-6 6" />
+                          </svg>
+                          <span className="chat-group-label">{group.label}</span>
+                          <span className="chat-group-count">{group.chats.length}</span>
+                        </button>
+                      </h2>
+                    ) : null}
+                    {collapsed ? null : group.chats.map(renderChatItem)}
+                  </div>
+                );
+              })
             )}
             {moreChats ? (
               <MoreChats

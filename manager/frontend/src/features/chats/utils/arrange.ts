@@ -1,6 +1,6 @@
 import type { Chat, ChatIndicator } from '../types';
 import { attentionRank } from './indicators';
-import { readAllowed, writeStored } from './storage';
+import { readAllowed, readStored, writeStored } from './storage';
 
 export const CHAT_GROUP_BY = ['none', 'project', 'date'] as const;
 export type ChatGroupBy = (typeof CHAT_GROUP_BY)[number];
@@ -44,12 +44,14 @@ export const CHAT_SORT_OPTIONS: ReadonlyArray<{ value: ChatSort; label: string }
 
 export const CHAT_GROUP_STORAGE_KEY = 'manager_chats_group';
 export const CHAT_SORT_STORAGE_KEY = 'manager_chats_sort';
+export const CHAT_COLLAPSED_STORAGE_KEY = 'manager_chats_collapsed';
 
 export const NO_PROJECT_LABEL = 'No project';
 export const UNKNOWN_PROJECT_LABEL = 'Unknown project';
 
 const PROJECT_NONE_KEY = 'project:none';
 const PROJECT_UNKNOWN_KEY = 'project:unknown';
+const DATE_KEY_PREFIX = 'date:';
 
 export interface ChatGroup {
   key: string;
@@ -105,6 +107,51 @@ export function writeChatGroupBy(value: ChatGroupBy): void {
 
 export function writeChatSort(value: ChatSort): void {
   writeStored(CHAT_SORT_STORAGE_KEY, value);
+}
+
+/**
+ * The group keys the reader has collapsed. Stored as a list rather than one
+ * key per group so a blocked or cleared storage costs the whole set and never
+ * half of it, and anything that is not a list of strings reads as none
+ * collapsed: a hand-edited value should not hide chats.
+ */
+export function readCollapsedChatGroups(): Set<string> {
+  const raw = readStored(CHAT_COLLAPSED_STORAGE_KEY);
+  if (raw === null) return new Set();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((value): value is string => typeof value === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeCollapsedChatGroups(keys: ReadonlySet<string>): void {
+  writeStored(CHAT_COLLAPSED_STORAGE_KEY, JSON.stringify([...keys]));
+}
+
+/**
+ * The collapsed set with dead date keys dropped.
+ *
+ * A date group is keyed by one calendar day, so collapsing Today leaves a key
+ * for a day the list will never show again, and a reader who collapses the top
+ * group daily would accumulate one forever. Project keys outlive the grouping
+ * they were made under, so they are kept, and nothing is dropped unless dates
+ * are what the groups on hand are keyed by.
+ */
+export function pruneCollapsedGroups(
+  collapsed: ReadonlySet<string>,
+  groups: readonly ChatGroup[],
+  groupBy: ChatGroupBy
+): Set<string> {
+  const next = new Set(collapsed);
+  if (groupBy !== 'date') return next;
+  const live = new Set(groups.map((group) => group.key));
+  for (const key of next) {
+    if (key.startsWith(DATE_KEY_PREFIX) && !live.has(key)) next.delete(key);
+  }
+  return next;
 }
 
 export function arrangeChats(chats: readonly Chat[], options: ArrangeChatsOptions): ChatGroup[] {
@@ -213,7 +260,7 @@ function groupOf(
   const field =
     sort === 'created_desc' || sort === 'created_asc' ? chat.created_at : chat.updated_at;
   const date = parseDate(field);
-  return { key: `date:${localDayKey(date)}`, label: dateGroupLabel(date, now) };
+  return { key: `${DATE_KEY_PREFIX}${localDayKey(date)}`, label: dateGroupLabel(date, now) };
 }
 
 function timestamp(value: string): number {

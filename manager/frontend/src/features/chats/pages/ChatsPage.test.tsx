@@ -27,7 +27,11 @@ import type {
   ReasoningEffort,
   UpdateChatRequest,
 } from '../types';
-import { CHAT_GROUP_STORAGE_KEY, CHAT_SORT_STORAGE_KEY } from '../utils/arrange';
+import {
+  CHAT_COLLAPSED_STORAGE_KEY,
+  CHAT_GROUP_STORAGE_KEY,
+  CHAT_SORT_STORAGE_KEY,
+} from '../utils/arrange';
 import { draftKey } from '../utils/drafts';
 import { CHAT_FILTER_STORAGE_KEY } from '../utils/indicators';
 
@@ -5910,7 +5914,9 @@ describe('ChatsPage', () => {
       chooseSelect('Group chats', 'Project');
       chooseSelect('Sort chats', 'Title A-Z');
 
-      const headers = screen.getAllByRole('heading', { level: 2 }).map((node) => node.textContent);
+      const headers = [...document.querySelectorAll('.chat-group-label')].map(
+        (node) => node.textContent
+      );
       expect(headers).toEqual(['Alpha', 'Zeta', 'Unknown project', 'No project']);
       const titles = [...document.querySelectorAll('.chat-title')].map((node) => node.textContent);
       expect(titles).toEqual(['Able', 'Zed', 'Zeta chat', 'Gone', 'Loose']);
@@ -5933,8 +5939,8 @@ describe('ChatsPage', () => {
       await screen.findByRole('combobox', { name: 'Group chats' });
       chooseSelect('Group chats', 'Date');
 
-      expect(screen.getByRole('heading', { name: 'Today' })).toBeInTheDocument();
-      expect(screen.getByRole('heading', { name: 'Yesterday' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Today, 1' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Yesterday, 1' })).toBeInTheDocument();
     });
 
     it('restores grouping from localStorage and hides it while searching', async () => {
@@ -5942,7 +5948,7 @@ describe('ChatsPage', () => {
       mockClient.searchChatMessages.mockResolvedValue({ results: [], total: 0 });
 
       renderChatsPage();
-      expect(await screen.findByRole('heading', { name: 'No project' })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: /^No project/ })).toBeInTheDocument();
 
       const searchInput = screen.getByTestId('chat-search-input');
       fireEvent.change(searchInput, { target: { value: 'TypeScript' } });
@@ -5951,7 +5957,49 @@ describe('ChatsPage', () => {
       await waitFor(() => {
         expect(screen.queryByRole('combobox', { name: 'Group chats' })).not.toBeInTheDocument();
       });
-      expect(screen.queryByRole('heading', { name: 'No project' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: /^No project/ })).not.toBeInTheDocument();
+    });
+
+    it('collapses a group from its header and remembers it', async () => {
+      localStorage.setItem(CHAT_GROUP_STORAGE_KEY, 'project');
+
+      renderChatsPage();
+      const toggle = await screen.findByRole('button', { name: /^No project/ });
+      expect(document.querySelectorAll('.chat-title').length).toBeGreaterThan(0);
+
+      fireEvent.click(toggle);
+
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(document.querySelectorAll('.chat-title').length).toBe(0);
+      expect(JSON.parse(localStorage.getItem(CHAT_COLLAPSED_STORAGE_KEY)!)).toEqual([
+        'project:none',
+      ]);
+
+      fireEvent.click(toggle);
+
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      expect(document.querySelectorAll('.chat-title').length).toBeGreaterThan(0);
+      expect(JSON.parse(localStorage.getItem(CHAT_COLLAPSED_STORAGE_KEY)!)).toEqual([]);
+    });
+
+    it('starts a remembered group collapsed, counting the chats it hides', async () => {
+      localStorage.setItem(CHAT_GROUP_STORAGE_KEY, 'project');
+      localStorage.setItem(CHAT_COLLAPSED_STORAGE_KEY, JSON.stringify(['project:none']));
+      mockClient.getChats.mockResolvedValue([mockChats[0], mockChats[1]]);
+
+      renderChatsPage();
+      const toggle = await screen.findByRole('button', { name: 'No project, 2' });
+
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(document.querySelectorAll('.chat-title').length).toBe(0);
+    });
+
+    it('has nothing to collapse while the list is ungrouped', async () => {
+      renderChatsPage();
+      await screen.findByRole('combobox', { name: 'Group chats' });
+
+      expect(document.querySelector('.chat-group-toggle')).toBeNull();
+      expect(document.querySelectorAll('.chat-title').length).toBeGreaterThan(0);
     });
 
     it('hides arrange controls when there are no chats', async () => {
