@@ -81,7 +81,16 @@ jobs:
       # packages, and a renderer with extra fonts available produces different
       # glyphs from one without them for anything that falls back.
       - name: Install ImageMagick
-        run: sudo apt-get update && sudo apt-get install -y imagemagick
+        run: |
+          set -eu
+          # apt-get update exits non-zero when any configured source fails, so
+          # a third-party repository the runner image ships and this job never
+          # reads can take the whole check down: packages.microsoft.com answered
+          # 403 Forbidden and failed this step on 8b4978e4. Drop those lists
+          # first, leaving the Ubuntu archives this install actually needs.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft*
+          sudo apt-get update
+          sudo apt-get install -y imagemagick
 
       # The screenshots in this PR were rendered from the merge of the PR into
       # its base, so the only honest baseline is that same base commit. Falling
