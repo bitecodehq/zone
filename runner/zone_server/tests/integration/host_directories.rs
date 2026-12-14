@@ -97,7 +97,7 @@ async fn a_relative_host_directory_is_refused() {
 async fn a_container_without_host_root_refuses_saves() {
     let config = Config {
         host_mounts: HostMounts {
-            host_root: None,
+            roots: Vec::new(),
             in_container: true,
         },
         ..crate::common::test_config()

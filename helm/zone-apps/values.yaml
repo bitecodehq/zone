@@ -200,6 +200,11 @@ server:
   # the pod's /app/workspace. Recreate the deployment after changing it.
   hostRoot: ""
 
+  # Further absolute host directories, mounted at /host2, /host3 and /host4 in
+  # the order given. Workspace Folders may name any path under any of them.
+  # Four roots in total, counting hostRoot; a longer list fails the render.
+  hostRoots: []
+
   # Per organization and agent: every sign-in's own claude or codex home
   # under <state>/<org>/<agent>/logins/<id>, holding codex's auth.json and
   # the CLI's session files under its projects/ or sessions/, beside the

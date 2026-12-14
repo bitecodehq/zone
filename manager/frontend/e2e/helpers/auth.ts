@@ -301,6 +301,7 @@ export async function mockCommonEndpoints(page: Page): Promise<void> {
       body: JSON.stringify({
         in_container: true,
         host_root: '/Users/you',
+        host_roots: ['/Users/you'],
         container_root: '/host',
         ready: true,
         hint: 'Folders must live under /Users/you.',

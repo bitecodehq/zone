@@ -32,6 +32,7 @@ export interface UpdateWorkspaceRequest {
 export interface HostMounts {
   in_container: boolean;
   host_root: string | null;
+  host_roots: string[];
   container_root: string | null;
   ready: boolean;
   hint: string;

@@ -937,11 +937,22 @@ status doesn't rewrite the index under an open editor.
   file under home, subject to the `zone` user's permissions. Pick the
   smallest parent that covers the folders you will select.
 
+### `ZONE_HOST_ROOT_2`, `ZONE_HOST_ROOT_3`, `ZONE_HOST_ROOT_4`
+- **Default**: empty, each mounting `./.zone/host-empty` at its path.
+- **Description**: Further absolute host directories, mounted at `/host2`,
+  `/host3` and `/host4`. A folder may name a path under any root, so a
+  directory outside `ZONE_HOST_ROOT` is reached by giving it a slot of its
+  own rather than widening the first root. Slots are independent and may be
+  filled in any order. Recreate the manager after changing one.
+- **Note**: Four roots is the limit, because compose and the chart mount one
+  path per slot and the server reads the same four names. When roots overlap,
+  the deepest one holding a folder is the mount it is read through.
+
 ### `ZONE_IN_CONTAINER`
 - **Default**: unset (native). Compose sets `1`.
-- **Description**: When set, host folders are mapped through `/host` using
-  `ZONE_HOST_ROOT`. When unset, stored paths are used as they are on this
-  machine.
+- **Description**: When set, host folders are mapped through the host roots'
+  mounts (`/host`, `/host2`, `/host3`, `/host4`). When unset, stored paths are
+  used as they are on this machine.
 
 ### Signing in
 
@@ -1798,8 +1809,9 @@ once approved, and its file tools read whatever else the server's user can.
   at `/app/agent-state` and passes `ZONE_AGENT_STATE_DIR`,
   `ZONE_AGENT_HOST_LOGIN` (default `false`), `ZONE_LLM_BACKEND` (default
   `litellm`), `ZONE_CHAT_AGENT_CWD` (default `/app/workspace`, on the
-  `zone_manager_workspace` volume), `ZONE_HOST_ROOT` (empty by default,
-  mounted at `/host`),
+  `zone_manager_workspace` volume), `ZONE_HOST_ROOT` and `ZONE_HOST_ROOT_2`
+  through `_4` (empty by default, mounted at `/host`, `/host2`, `/host3` and
+  `/host4`),
   `ZONE_IN_CONTAINER` (`1`), `ZONE_PROJECT_CLONE_DIR` (`/tmp/repos`, on the
   `zone_manager_repos` volume),
   `ZONE_AGENT_ENV_PASSTHROUGH`, `ZONE_CODEX_SANDBOX` (default
@@ -2893,6 +2905,7 @@ Need to find a specific config? Quick lookup:
   ZONE_CODEX_API_URL, ZONE_AGENT_CALLBACK, ZONE_AGENT_CALLBACK_BIND,
   ZONE_AGENT_CALLBACK_PORT, ZONE_CONSOLE_ORIGINS, ZONE_CODEX_SANDBOX,
   ZONE_AGENT_ENV_PASSTHROUGH, ZONE_CHAT_AGENT_CWD, ZONE_HOST_ROOT,
+  ZONE_HOST_ROOT_2, ZONE_HOST_ROOT_3, ZONE_HOST_ROOT_4,
   ZONE_IN_CONTAINER, ZONE_PROJECT_CLONE_DIR
 - **Image, video, and audio generation**: COMFYUI_ENABLED, COMFYUI_BASE_URL,
   COMFYUI_API_TOKEN, COMFYUI_TOKEN_HEADER, COMFYUI_MODELS_DIRECTORY,

@@ -1249,6 +1249,7 @@ export async function setupCommonRoutes(page: Page, populated = false): Promise<
       body = {
         in_container: true,
         host_root: '/Users/you',
+        host_roots: ['/Users/you'],
         container_root: '/host',
         ready: true,
         hint: 'Folders must live under /Users/you.',

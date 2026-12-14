@@ -3,13 +3,35 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// Where compose bind-mounts `ZONE_HOST_ROOT` inside the manager.
+/// How many host roots an instance can bind-mount. Compose wires a slot each, and the chart
+/// refuses a longer list, so this is the number the manager and its deployment agree on.
+pub const MAX_HOST_ROOTS: usize = 4;
+
+/// Where compose bind-mounts the first host root inside the manager.
 pub const CONTAINER_ROOT: &str = "/host";
+
+/// Where compose bind-mounts each slot, in the order the environment names them.
+pub const CONTAINER_ROOTS: [&str; MAX_HOST_ROOTS] = ["/host", "/host2", "/host3", "/host4"];
+
+/// The environment variable naming the root in `index`.
+pub fn root_variable(index: usize) -> String {
+    match index {
+        0 => "ZONE_HOST_ROOT".to_string(),
+        other => format!("ZONE_HOST_ROOT_{}", other + 1),
+    }
+}
+
+/// One host root and the path it is mounted at inside the manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub host: PathBuf,
+    pub container: &'static str,
+}
 
 /// Instance mapping from host paths the UI stores to paths the process can open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostMounts {
-    pub host_root: Option<PathBuf>,
+    pub roots: Vec<Mount>,
     pub in_container: bool,
 }
 
@@ -22,6 +44,22 @@ pub enum MapError {
     Missing,
 }
 
+/// `a`, `a or b`, `a, b or c`: the roots as a person reads them.
+fn listed(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for (index, path) in paths.iter().enumerate() {
+        if index > 0 {
+            out.push_str(if index + 1 == paths.len() {
+                " or "
+            } else {
+                ", "
+            });
+        }
+        out.push_str(&path.display().to_string());
+    }
+    out
+}
+
 impl MapError {
     pub fn code(&self) -> &'static str {
         match self {
@@ -32,22 +70,26 @@ impl MapError {
         }
     }
 
-    pub fn message(&self, host_root: Option<&Path>, host: &str) -> String {
+    pub fn message(&self, host_roots: &[PathBuf], host: &str) -> String {
         match self {
             Self::Unset => {
                 "Set ZONE_HOST_ROOT to a host folder and recreate the manager so chats can see it."
                     .to_string()
             }
             Self::Invalid => "Each folder must be an absolute path without ..".to_string(),
-            Self::Outside => match host_root {
-                Some(root) => format!(
-                    "Folder must be under ZONE_HOST_ROOT ({}). Set ZONE_HOST_ROOT to a parent of this folder and recreate the manager.",
-                    root.display()
-                ),
-                None => {
+            Self::Outside => match host_roots {
+                [] => {
                     "Folder is outside ZONE_HOST_ROOT. Set ZONE_HOST_ROOT and recreate the manager."
                         .to_string()
                 }
+                [only] => format!(
+                    "Folder must be under ZONE_HOST_ROOT ({}). Set ZONE_HOST_ROOT to a parent of this folder and recreate the manager.",
+                    only.display()
+                ),
+                many => format!(
+                    "Folder must be under one of the host roots ({}). Point a host root at a parent of this folder and recreate the manager.",
+                    listed(many)
+                ),
             },
             Self::Missing => format!("Not a directory: {host}"),
         }
@@ -81,20 +123,30 @@ pub fn normalize(raw: &str) -> Result<PathBuf, MapError> {
 
 impl HostMounts {
     pub fn from_env() -> Self {
-        let host_root = std::env::var("ZONE_HOST_ROOT")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .and_then(|value| match normalize(&value) {
-                Ok(path) => Some(path),
-                Err(_) => {
-                    tracing::warn!(
-                        path = value,
-                        "ZONE_HOST_ROOT must be an absolute path without ..; ignoring it"
-                    );
-                    None
+        let roots = (0..MAX_HOST_ROOTS)
+            .filter_map(|index| {
+                let variable = root_variable(index);
+                let raw = std::env::var(&variable).ok()?;
+                let raw = raw.trim().to_string();
+                if raw.is_empty() {
+                    return None;
                 }
-            });
+                match normalize(&raw) {
+                    Ok(host) => Some(Mount {
+                        host,
+                        container: CONTAINER_ROOTS[index],
+                    }),
+                    Err(_) => {
+                        tracing::warn!(
+                            variable,
+                            path = raw,
+                            "A host root must be an absolute path without ..; ignoring it"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
         let in_container = matches!(
             std::env::var("ZONE_IN_CONTAINER")
                 .ok()
@@ -105,49 +157,87 @@ impl HostMounts {
             Some("1" | "true" | "yes" | "on")
         );
         Self {
-            host_root,
+            roots,
             in_container,
         }
+    }
+
+    /// The host paths of every root, in the order the environment names them.
+    pub fn host_roots(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|mount| mount.host.clone()).collect()
+    }
+
+    /// The first root, which is what a placeholder and a one-root message read from.
+    pub fn host_root(&self) -> Option<&Path> {
+        self.roots.first().map(|mount| mount.host.as_path())
     }
 
     pub fn container_root(&self) -> Option<&'static str> {
         self.in_container.then_some(CONTAINER_ROOT)
     }
 
+    /// Every path inside the manager a host root is mounted at.
+    pub fn container_roots(&self) -> Vec<&'static str> {
+        self.roots.iter().map(|mount| mount.container).collect()
+    }
+
+    /// Whether `path` already names a place inside one of those mounts.
+    pub fn is_container_path(&self, path: &Path) -> bool {
+        self.in_container
+            && self
+                .container_roots()
+                .iter()
+                .any(|root| path.starts_with(root))
+    }
+
     pub fn ready(&self) -> bool {
-        !self.in_container || self.host_root.is_some()
+        !self.in_container || !self.roots.is_empty()
     }
 
     pub fn hint(&self) -> String {
         if !self.in_container {
             return "Paths are used as they are on this machine.".to_string();
         }
-        match &self.host_root {
-            Some(root) => format!(
+        match self.roots.as_slice() {
+            [] => "Set ZONE_HOST_ROOT to a host folder (often your home) and recreate the manager so chats can see it.".to_string(),
+            [only] => format!(
                 "Folders must live under {}. Recreate the manager after changing ZONE_HOST_ROOT.",
-                root.display()
+                only.host.display()
             ),
-            None => "Set ZONE_HOST_ROOT to a host folder (often your home) and recreate the manager so chats can see it.".to_string(),
+            _ => format!(
+                "Folders must live under {}. Recreate the manager after changing the host roots.",
+                listed(&self.host_roots())
+            ),
         }
     }
 
-    /// Host path the UI stores → path this process opens.
+    /// Host path the UI stores → path this process opens. The deepest root that holds the path
+    /// wins, so a root nested inside another one maps through its own mount.
     pub fn map(&self, host: &str) -> Result<PathBuf, MapError> {
         let host = normalize(host)?;
         if !self.in_container {
             return Ok(host);
         }
-        let Some(root) = self.host_root.as_ref() else {
+        if self.roots.is_empty() {
             return Err(MapError::Unset);
-        };
-        if host == *root {
-            return Ok(PathBuf::from(CONTAINER_ROOT));
         }
-        let relative = host.strip_prefix(root).map_err(|_| MapError::Outside)?;
-        if relative.as_os_str().is_empty() {
-            return Ok(PathBuf::from(CONTAINER_ROOT));
+        let mut best: Option<(usize, PathBuf)> = None;
+        for mount in &self.roots {
+            let Ok(relative) = host.strip_prefix(&mount.host) else {
+                continue;
+            };
+            let depth = mount.host.components().count();
+            if best.as_ref().is_some_and(|(deepest, _)| *deepest >= depth) {
+                continue;
+            }
+            let container = PathBuf::from(mount.container);
+            let mapped = match relative.as_os_str().is_empty() {
+                true => container,
+                false => container.join(relative),
+            };
+            best = Some((depth, mapped));
         }
-        Ok(PathBuf::from(CONTAINER_ROOT).join(relative))
+        best.map(|(_, mapped)| mapped).ok_or(MapError::Outside)
     }
 
     pub fn mapped_directory(&self, host: &str) -> Result<PathBuf, MapError> {
@@ -195,9 +285,16 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    fn container(root: &str) -> HostMounts {
+    fn container(roots: &[&str]) -> HostMounts {
         HostMounts {
-            host_root: Some(PathBuf::from(root)),
+            roots: roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| Mount {
+                    host: PathBuf::from(root),
+                    container: CONTAINER_ROOTS[index],
+                })
+                .collect(),
             in_container: true,
         }
     }
@@ -213,7 +310,7 @@ mod tests {
 
     #[test]
     fn container_mapping_strips_the_host_root() {
-        let mounts = container("/Users/jake/Local");
+        let mounts = container(&["/Users/jake/Local"]);
         assert_eq!(
             mounts.map("/Users/jake/Local/jbs").unwrap(),
             PathBuf::from("/host/jbs")
@@ -229,8 +326,36 @@ mod tests {
     }
 
     #[test]
+    fn a_later_root_maps_through_its_own_mount() {
+        let mounts = container(&["/Users/jake/Local", "/Volumes/Work", "/etc/zone"]);
+        assert_eq!(
+            mounts.map("/Users/jake/Local/jbs").unwrap(),
+            PathBuf::from("/host/jbs")
+        );
+        assert_eq!(
+            mounts.map("/Volumes/Work/api").unwrap(),
+            PathBuf::from("/host2/api")
+        );
+        assert_eq!(mounts.map("/etc/zone").unwrap(), PathBuf::from("/host3"));
+        assert_eq!(mounts.map("/Volumes/Other"), Err(MapError::Outside));
+    }
+
+    #[test]
+    fn the_deepest_root_holding_a_path_wins() {
+        let mounts = container(&["/Users", "/Users/jake/Local"]);
+        assert_eq!(
+            mounts.map("/Users/jake/Local/jbs").unwrap(),
+            PathBuf::from("/host2/jbs")
+        );
+        assert_eq!(
+            mounts.map("/Users/other/code").unwrap(),
+            PathBuf::from("/host/other/code")
+        );
+    }
+
+    #[test]
     fn a_path_outside_the_host_root_is_refused() {
-        let mounts = container("/Users/jake/Local");
+        let mounts = container(&["/Users/jake/Local"]);
         assert_eq!(mounts.map("/Users/jake/Other"), Err(MapError::Outside));
         assert_eq!(mounts.map("/Users/jake/Localish"), Err(MapError::Outside));
     }
@@ -238,11 +363,49 @@ mod tests {
     #[test]
     fn an_unset_host_root_in_a_container_cannot_map() {
         let mounts = HostMounts {
-            host_root: None,
+            roots: Vec::new(),
             in_container: true,
         };
         assert_eq!(mounts.map("/Users/jake/Local/jbs"), Err(MapError::Unset));
         assert!(!mounts.ready());
+    }
+
+    #[test]
+    fn the_hint_names_every_root() {
+        assert_eq!(
+            container(&["/Users/jake/Local"]).hint(),
+            "Folders must live under /Users/jake/Local. Recreate the manager after changing ZONE_HOST_ROOT."
+        );
+        assert_eq!(
+            container(&["/Users/jake/Local", "/Volumes/Work", "/etc/zone"]).hint(),
+            "Folders must live under /Users/jake/Local, /Volumes/Work or /etc/zone. Recreate the manager after changing the host roots."
+        );
+    }
+
+    #[test]
+    fn the_refusal_names_every_root() {
+        let mounts = container(&["/Users/jake/Local", "/Volumes/Work"]);
+        let message = MapError::Outside.message(&mounts.host_roots(), "/tmp/x");
+        assert!(
+            message.contains("/Users/jake/Local or /Volumes/Work"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn slots_name_the_environment_variables_compose_mounts() {
+        assert_eq!(root_variable(0), "ZONE_HOST_ROOT");
+        assert_eq!(root_variable(1), "ZONE_HOST_ROOT_2");
+        assert_eq!(root_variable(MAX_HOST_ROOTS - 1), "ZONE_HOST_ROOT_4");
+    }
+
+    #[test]
+    fn a_container_path_is_recognised_under_any_mount() {
+        let mounts = container(&["/Users/jake/Local", "/Volumes/Work"]);
+        assert!(mounts.is_container_path(Path::new("/host/jbs")));
+        assert!(mounts.is_container_path(Path::new("/host2/api")));
+        assert!(!mounts.is_container_path(Path::new("/host3/api")));
+        assert!(!HostMounts::default().is_container_path(Path::new("/host/jbs")));
     }
 
     #[test]
@@ -303,7 +466,7 @@ mod tests {
     #[test]
     fn chat_cwd_falls_back_when_nothing_maps() {
         let mounts = HostMounts {
-            host_root: None,
+            roots: Vec::new(),
             in_container: true,
         };
         assert_eq!(
