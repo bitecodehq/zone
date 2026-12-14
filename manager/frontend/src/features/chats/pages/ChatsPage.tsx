@@ -549,6 +549,13 @@ export default function ChatsPage() {
     return () => observer.disconnect();
   }, [displayedChat?.id]);
 
+  // A chat whose transcript never arrived leaves the promise of focus behind,
+  // so leaving it gives that promise up: opening it again from the list later
+  // is an ordinary switch and must not take focus or raise a keyboard.
+  useEffect(() => {
+    if (focusComposerFor.current !== selectedChatId) focusComposerFor.current = null;
+  }, [selectedChatId]);
+
   useEffect(() => {
     if (!displayedChat || focusComposerFor.current !== displayedChat.id) return;
     focusComposerFor.current = null;
