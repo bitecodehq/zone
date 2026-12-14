@@ -1269,6 +1269,17 @@ describe('ChatsPage', () => {
       );
     });
 
+    it('does not steal focus when opening an existing chat from the list', async () => {
+      renderChatsPage();
+
+      fireEvent.click(await screen.findByText('Chat 1'));
+
+      await screen.findByText('Hi there!');
+      expect(document.activeElement).not.toBe(
+        screen.getByPlaceholderText('Type a message, or drop a file...')
+      );
+    });
+
     it('repeats the settings of the chat created last, read afresh on the click', async () => {
       mockGetWorkspaceChatProviders.mockResolvedValue({
         default: selfHostedOffer,
