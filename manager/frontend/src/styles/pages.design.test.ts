@@ -285,6 +285,14 @@ describe('question card and receipts', () => {
     expect(receipts).not.toContain('grid-template-columns: repeat(auto-fit');
   });
 
+  it('keeps the meta separator out of the link that follows it', () => {
+    const receipts = read(join(features, 'chats', 'components', 'ActionReceipts.css'));
+    expect(rule(receipts, '.action-receipt-meta > *:not(:last-child)::after')).toContain(
+      "content: '·'"
+    );
+    expect(receipts).not.toContain('.action-receipt-meta > * + *::before');
+  });
+
   it('sets a receipt off from the message it follows', () => {
     const receipts = read(join(features, 'chats', 'components', 'ActionReceipts.css'));
     expect(rule(receipts, '.action-receipts')).toContain(
