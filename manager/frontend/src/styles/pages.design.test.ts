@@ -192,6 +192,16 @@ describe('chats layout', () => {
     expect(rule(chats, '.message-user .message-header')).toContain('order: 2');
   });
 
+  it('keeps a bubble inside its frame whatever token the message carries', () => {
+    const content = rule(chats, '.message-content');
+    // `break-word` wraps a long token but still sizes the bubble to it, and the
+    // reader's bubble overflows its start edge where nothing scrolls it back.
+    expect(content).toContain('overflow-wrap: anywhere');
+    expect(content).toContain('max-width: 100%');
+    expect(content).toContain('min-width: 0');
+    expect(rule(chats, '.message-markdown pre')).toContain('overflow-x: auto');
+  });
+
   it('sets chat prose at 14/22 and code at 12', () => {
     expect(rule(chats, '.message')).toContain('font-size: var(--ui-text-md)');
     expect(rule(chats, '.message')).toContain('line-height: 1.375rem');
