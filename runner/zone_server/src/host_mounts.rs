@@ -386,7 +386,10 @@ mod tests {
     fn the_refusal_names_every_root() {
         let mounts = container(&["/Users/jake/Local", "/Volumes/Work"]);
         let message = MapError::Outside.message(&mounts.host_roots(), "/tmp/x");
-        assert!(message.contains("/Users/jake/Local or /Volumes/Work"), "{message}");
+        assert!(
+            message.contains("/Users/jake/Local or /Volumes/Work"),
+            "{message}"
+        );
     }
 
     #[test]
