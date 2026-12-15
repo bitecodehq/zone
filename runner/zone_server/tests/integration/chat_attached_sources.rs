@@ -1,11 +1,15 @@
 //! Attaching sources to a chat: the attachment round-trips, stays inside the
-//! chat's workspace, and is what a retrieval for that chat is confined to.
+//! chat's workspace, and is what a retrieval for that chat is confined to. A
+//! chat with nothing attached that belongs to a project reads that project's
+//! source.
 
 use crate::common::{TestClient, seed_chat};
 use axum::http::StatusCode;
 use serde_json::json;
 use uuid::Uuid;
 use zone_server::agent::tools::{ChatTools, WorkspaceScope};
+use zone_server::db::projects::{self, NewProject};
+use zone_server::db::source_scope::SourceScope;
 use zone_server::db::{chat_attached_sources, knowledge};
 
 async fn create_source(client: &TestClient, token: &str, workspace: &str, name: &str) -> Uuid {
@@ -226,5 +230,135 @@ async fn an_attachment_confines_what_the_chat_tool_searches() {
     assert!(
         answer.contains("1 source(s) attached to this chat"),
         "{answer}"
+    );
+}
+
+async fn place_in_project(pool: &sqlx::PgPool, chat: Uuid, workspace: Uuid, source: Uuid) {
+    let project = projects::create(
+        pool,
+        NewProject {
+            name: "Project",
+            description: None,
+            workspace_id: Some(workspace),
+            source_id: Some(source),
+            status: None,
+        },
+    )
+    .await
+    .expect("a project");
+    sqlx::query("UPDATE chats SET project_id = $2 WHERE id = $1")
+        .bind(chat)
+        .bind(project.id)
+        .execute(pool)
+        .await
+        .expect("the chat belongs to the project");
+}
+
+#[tokio::test]
+async fn a_project_chat_reads_its_project_source_until_something_is_attached() {
+    let client = TestClient::with_db().await;
+    let (token, chat, workspace) = seed_chat(&client, "llama3.1").await;
+    let pool = client.state().db().clone();
+    let chat_id = Uuid::parse_str(&chat).unwrap();
+    let workspace_id = Uuid::parse_str(&workspace).unwrap();
+    let repository = create_source(&client, &token, &workspace, "Repository").await;
+    let notes = create_source(&client, &token, &workspace, "Notes").await;
+
+    assert_eq!(
+        SourceScope::of(&pool, Some(chat_id)).await,
+        SourceScope::Workspace,
+        "a chat outside any project reads the whole workspace"
+    );
+
+    place_in_project(&pool, chat_id, workspace_id, repository).await;
+    assert_eq!(
+        SourceScope::of(&pool, Some(chat_id)).await,
+        SourceScope::Project(repository)
+    );
+
+    client
+        .put_json_auth(
+            &format!("/api/chats/{chat}/sources"),
+            &json!({ "source_ids": [notes] }),
+            &token,
+        )
+        .await
+        .assert_status(StatusCode::OK);
+    assert_eq!(
+        SourceScope::of(&pool, Some(chat_id)).await,
+        SourceScope::Attached(vec![notes]),
+        "what the person attached wins over the project"
+    );
+
+    client
+        .put_json_auth(
+            &format!("/api/chats/{chat}/sources"),
+            &json!({ "source_ids": [] }),
+            &token,
+        )
+        .await
+        .assert_status(StatusCode::OK);
+    sqlx::query("UPDATE sources SET is_active = FALSE WHERE id = $1")
+        .bind(repository)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        SourceScope::of(&pool, Some(chat_id)).await,
+        SourceScope::Workspace,
+        "a project whose source is gone reads the whole workspace"
+    );
+    assert_eq!(SourceScope::of(&pool, None).await, SourceScope::Workspace);
+}
+
+/// A project narrows the sources searched but, unlike an attachment, keeps
+/// the workspace's knowledge base in reach.
+#[tokio::test]
+async fn a_project_chat_tool_still_searches_the_knowledge_base() {
+    let client = TestClient::with_db().await;
+    let (token, chat, workspace) = seed_chat(&client, "llama3.1").await;
+    let pool = client.state().db().clone();
+    let workspace_id = Uuid::parse_str(&workspace).unwrap();
+    let chat_id = Uuid::parse_str(&chat).unwrap();
+    let user_id: Uuid =
+        sqlx::query_scalar("SELECT user_id FROM workspace_members WHERE workspace_id = $1 LIMIT 1")
+            .bind(workspace_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    knowledge::create_knowledge(
+        &pool,
+        workspace_id,
+        "Harbour bridge facts",
+        "The harbour bridge opened in 1932 and carries eight lanes.",
+        None,
+        &[],
+        12,
+        user_id,
+    )
+    .await
+    .unwrap();
+    let repository = create_source(&client, &token, &workspace, "Repository").await;
+    place_in_project(&pool, chat_id, workspace_id, repository).await;
+
+    let tools = ChatTools::build(WorkspaceScope {
+        state: client.state().clone(),
+        workspace_id,
+        chat_id: Some(chat_id),
+        user_id,
+        offline: false,
+        origin: zone_server::db::tasks::Origin::Member,
+    })
+    .await;
+    let searched = tools
+        .execute(
+            "search_knowledge",
+            &json!({"query": "harbour bridge"}).to_string(),
+        )
+        .await;
+
+    assert!(
+        searched.output.clone().unwrap_or_default().contains("1932"),
+        "{searched:?}"
     );
 }

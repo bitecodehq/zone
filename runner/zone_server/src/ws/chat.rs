@@ -53,9 +53,8 @@ use crate::agent::{
 };
 use crate::auth::validate_access_token;
 use crate::cluster::Bus;
-use crate::db::{
-    self, chat_attached_sources, chat_sources, chats, knowledge, sessions, workspace_members,
-};
+use crate::db::source_scope::SourceScope;
+use crate::db::{self, chat_sources, chats, knowledge, sessions, workspace_members};
 use crate::mcp::AgentTools;
 #[cfg(test)]
 use crate::services::character::ChatCharacter;
@@ -4035,7 +4034,7 @@ async fn prepare_chat(
         &preparation.skills,
     );
     let mut retrieval = String::new();
-    if !agentic && character.is_none() {
+    if character.is_none() {
         let query_embedding = match state.embedding_service() {
             Some(embedding_service) => {
                 match embedding_service
@@ -4055,10 +4054,9 @@ async fn prepare_chat(
             None => None,
         };
 
-        let attached = chat_attached_sources::scope(state.db(), Some(chat_id)).await;
-        let knowledge_hits = match &attached {
-            Some(_) => Vec::new(),
-            None => {
+        let scope = SourceScope::of(state.db(), Some(chat_id)).await;
+        let knowledge_hits = match scope.reads_knowledge() {
+            true => {
                 retrieve_knowledge(
                     state.db(),
                     query_embedding.as_deref(),
@@ -4068,13 +4066,14 @@ async fn prepare_chat(
                 )
                 .await
             }
+            false => Vec::new(),
         };
 
         let mut source_lines = Vec::new();
         if let Some(context_service) = state.context_service() {
             let filters = zone_context::embeddings::SearchFilters {
                 workspace_id: Some(workspace_id),
-                source_ids: attached.clone(),
+                source_ids: scope.sources(),
                 categories: None,
                 min_quality: None,
                 since: None,
