@@ -1235,6 +1235,7 @@ async fn only_a_full_fetch_reports_progress_for_a_file_that_is_not_utf8() {
             IndexedBlob {
                 blob_sha: Some(object('c')),
                 has_embeddings: true,
+                has_chunks: true,
             },
         )]),
         ..FetchConfig::default()

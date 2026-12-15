@@ -3,6 +3,7 @@
 //! The ContextService integrates all components to provide a complete
 //! content gathering, analysis, embedding, and search solution.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use abnegate_index::HybridSearchConfig;
@@ -322,6 +323,10 @@ impl ContextService {
                     error = %e,
                     "failed to persist source sync version"
                 );
+            }
+            if source_fetch_config.index_mode {
+                self.embed_unembedded(source.id, &fetch_result.items, &mut result)
+                    .await;
             }
             total_items.extend(fetch_result.items);
 
@@ -718,11 +723,61 @@ impl ContextService {
             .replace_content_chunks(item_id, &persisted_chunks)
             .await?;
 
-        let pairs = self.embed_chunks_resilient(item, &persisted_chunks).await?;
+        let count = self
+            .embed_chunks(item.source_id, &item.uri, &persisted_chunks)
+            .await?;
+        Ok(StoreOutcome::Embedded(count))
+    }
+
+    /// Embed the stored chunks of files an earlier index could not embed, so a
+    /// failed embedding is retried from the store rather than by downloading
+    /// the file from its source again. Files `fetched` this time are embedded
+    /// with the rest of the fetch.
+    async fn embed_unembedded(
+        &self,
+        source_id: Uuid,
+        fetched: &[ContentItem],
+        result: &mut GatheringResult,
+    ) {
+        let unembedded = match self.vector_store.unembedded(source_id).await {
+            Ok(unembedded) => unembedded,
+            Err(error) => {
+                tracing::warn!(%source_id, %error, "Could not list the stored files without embeddings");
+                return;
+            }
+        };
+        let fetched: HashSet<&str> = fetched.iter().map(|item| item.uri.as_str()).collect();
+        for item in unembedded {
+            if fetched.contains(item.uri.as_str()) {
+                continue;
+            }
+            let embedded = match self.vector_store.content_chunks(item.id).await {
+                Ok(chunks) => self.embed_chunks(source_id, &item.uri, &chunks).await,
+                Err(error) => Err(error),
+            };
+            match embedded {
+                Ok(count) => result.embeddings_created += count,
+                Err(error) => {
+                    tracing::warn!(%source_id, uri = %item.uri, %error, "Embedding stored chunks failed");
+                    result.errors.push((
+                        source_id,
+                        format!("Embedding stored chunks failed: {error}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn embed_chunks(
+        &self,
+        source_id: Uuid,
+        uri: &str,
+        chunks: &[ContentChunk],
+    ) -> Result<usize> {
+        let pairs = self.embed_chunks_resilient(uri, chunks).await?;
         if pairs.is_empty() {
             return Err(ContextError::Embedding(format!(
-                "no chunks could be embedded for {}",
-                item.uri
+                "no chunks could be embedded for {uri}"
             )));
         }
 
@@ -731,8 +786,8 @@ impl ContextService {
             .map(|(chunk, vector)| {
                 Embedding::new(
                     chunk.id,
-                    item_id,
-                    item.source_id,
+                    chunk.content_item_id,
+                    source_id,
                     vector,
                     self.embedding_service.model(),
                 )
@@ -740,12 +795,12 @@ impl ContextService {
             .collect();
 
         self.vector_store.store_batch(&embeddings).await?;
-        Ok(StoreOutcome::Embedded(embeddings.len()))
+        Ok(embeddings.len())
     }
 
     async fn embed_chunks_resilient(
         &self,
-        item: &ContentItem,
+        uri: &str,
         chunks: &[ContentChunk],
     ) -> Result<Vec<(ContentChunk, Vec<f32>)>> {
         let texts: Vec<&str> = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
@@ -759,7 +814,7 @@ impl ContextService {
             Err(err) if err.is_fatal_embedding() => Err(err),
             Err(err) => {
                 tracing::warn!(
-                    uri = %item.uri,
+                    %uri,
                     error = %err,
                     "batch embed failed; retrying chunks individually"
                 );
@@ -769,7 +824,7 @@ impl ContextService {
                         Ok(vector) => ok.push((chunk.clone(), vector)),
                         Err(chunk_err) if chunk_err.is_context_length() => {
                             tracing::warn!(
-                                uri = %item.uri,
+                                %uri,
                                 chunk_index = chunk.chunk_index,
                                 chars = chunk.text.chars().count(),
                                 "skipping chunk that exceeds embedding context"
@@ -778,7 +833,7 @@ impl ContextService {
                         Err(chunk_err) if chunk_err.is_fatal_embedding() => return Err(chunk_err),
                         Err(chunk_err) => {
                             tracing::warn!(
-                                uri = %item.uri,
+                                %uri,
                                 chunk_index = chunk.chunk_index,
                                 error = %chunk_err,
                                 "skipping chunk after embed failure"

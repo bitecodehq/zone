@@ -1064,6 +1064,7 @@ mod tests {
             crate::content::IndexedBlob {
                 blob_sha: Some(fingerprint),
                 has_embeddings: true,
+                has_chunks: true,
             },
         );
 

@@ -1,4 +1,6 @@
 use abnegate_vcs::PullRequestService;
+use std::collections::HashMap;
+
 use base64::Engine;
 use chrono::Utc;
 use serde_json::json;
@@ -14,6 +16,7 @@ use zone_context::adapters::NoOpProgress;
 use zone_context::adapters::SourceAdapter;
 use zone_context::content::FetchConfig;
 use zone_context::content::FetchStrategy;
+use zone_context::content::IndexedBlob;
 use zone_core::Source;
 use zone_core::SourceCategory;
 use zone_core::SourceType;
@@ -164,6 +167,103 @@ async fn test_github_fetch_mocked_repo() {
     let lib_rs = fetch_result.items.iter().find(|i| i.title == "lib.rs");
     assert!(lib_rs.is_some());
     assert!(lib_rs.unwrap().content.is_some());
+}
+
+#[tokio::test]
+async fn a_stored_file_whose_embedding_failed_is_not_downloaded_again() {
+    const STORED: &str = "0b3d8b29493059afd7f9912106279c4643ac4939";
+    const CHANGED: &str = "ffcb2deee9131e6cda4faa78bb40423c9b847ff0";
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/testowner/testrepo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "testrepo",
+            "default_branch": "main"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/testowner/testrepo/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": "6367c48dd193d56ea7b0baad25b19455e529f5ee",
+            "tree": [
+                {"path": "README.md", "type": "blob", "mode": "100644", "size": 100, "sha": STORED},
+                {"path": "src/lib.rs", "type": "blob", "mode": "100644", "size": 500, "sha": CHANGED}
+            ],
+            "truncated": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/testowner/testrepo/contents/README.md"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/testowner/testrepo/contents/src/lib.rs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "lib.rs",
+            "path": "src/lib.rs",
+            "sha": CHANGED,
+            "size": 500,
+            "type": "file",
+            "content": base64::engine::general_purpose::STANDARD.encode("pub fn hello() {}"),
+            "encoding": "base64"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let config = FetchConfig {
+        known_blobs: HashMap::from([
+            (
+                "github://testowner/testrepo/README.md@main".to_string(),
+                IndexedBlob {
+                    blob_sha: Some(STORED.to_string()),
+                    has_embeddings: false,
+                    has_chunks: true,
+                },
+            ),
+            (
+                "github://testowner/testrepo/src/lib.rs@main".to_string(),
+                IndexedBlob {
+                    blob_sha: Some(STORED.to_string()),
+                    has_embeddings: false,
+                    has_chunks: true,
+                },
+            ),
+        ]),
+        ..FetchConfig::default()
+    };
+    let result = served(&server)
+        .fetch(
+            &create_test_source("testowner", "testrepo", None, None, None),
+            &config,
+            FetchStrategy::Full,
+            &NoOpProgress,
+        )
+        .await
+        .unwrap();
+
+    let titles: Vec<&str> = result
+        .items
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["lib.rs"],
+        "only the file whose blob changed is downloaded"
+    );
+    assert_eq!(result.stats.items_skipped, 1);
+    assert!(
+        result
+            .live_uris
+            .contains(&"github://testowner/testrepo/README.md@main".to_string()),
+        "the skipped file stays live, so the index keeps its stored chunks"
+    );
 }
 
 #[tokio::test]

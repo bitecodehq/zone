@@ -6,11 +6,13 @@
 mod retention;
 mod sizing;
 mod tokenizer;
+mod unembedded;
 mod uri_namespace;
 
 pub use retention::Retention;
 pub use sizing::*;
 pub use tokenizer::*;
+pub use unembedded::Unembedded;
 pub use uri_namespace::UriNamespace;
 
 use std::collections::HashMap;
@@ -173,7 +175,7 @@ impl ContentMetadata {
 }
 
 /// A chunk of content ready for embedding
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentChunk {
     /// Unique identifier for this chunk
     pub id: Uuid,
@@ -221,6 +223,9 @@ pub struct IndexedBlob {
     pub blob_sha: Option<String>,
     /// Whether searchable embeddings already exist for this URI
     pub has_embeddings: bool,
+    /// Whether the chunks of this URI are stored, so missing embeddings can be
+    /// made from them without downloading the blob again
+    pub has_chunks: bool,
 }
 
 /// Configuration for content fetching
@@ -252,10 +257,11 @@ pub struct FetchConfig {
 }
 
 impl FetchConfig {
-    /// Skip downloading a blob that is already indexed at this SHA
+    /// Skip downloading a blob already stored at this SHA, embedded or not
     pub fn should_skip_blob(&self, uri: &str, blob_sha: &str) -> bool {
         self.known_blobs.get(uri).is_some_and(|known| {
-            known.has_embeddings && known.blob_sha.as_deref() == Some(blob_sha)
+            (known.has_embeddings || known.has_chunks)
+                && known.blob_sha.as_deref() == Some(blob_sha)
         })
     }
 
@@ -526,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn test_should_skip_blob_requires_matching_sha_and_embeddings() {
+    fn test_should_skip_blob_requires_matching_sha_and_stored_content() {
         let uri = "github://owner/repo/src/lib.rs@main";
         let mut config = FetchConfig::default();
         config.known_blobs.insert(
@@ -534,12 +540,19 @@ mod tests {
             IndexedBlob {
                 blob_sha: Some("abc".to_string()),
                 has_embeddings: true,
+                has_chunks: true,
             },
         );
 
         assert!(config.should_skip_blob(uri, "abc"));
         assert!(!config.should_skip_blob(uri, "def"));
         config.known_blobs.get_mut(uri).unwrap().has_embeddings = false;
+        assert!(
+            config.should_skip_blob(uri, "abc"),
+            "a blob whose embedding failed is embedded from its stored chunks, not downloaded again"
+        );
+        assert!(!config.should_skip_blob(uri, "def"));
+        config.known_blobs.get_mut(uri).unwrap().has_chunks = false;
         assert!(!config.should_skip_blob(uri, "abc"));
     }
 

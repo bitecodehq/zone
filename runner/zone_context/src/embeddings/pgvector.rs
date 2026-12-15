@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::content::ContentChunk;
 use crate::content::ContentItem;
 use crate::content::Retention;
+use crate::content::Unembedded;
 use crate::content::UriNamespace;
 use crate::error::{ContextError, Result};
 
@@ -345,6 +346,7 @@ impl PgVectorStore {
             uri: String,
             blob_sha: Option<String>,
             has_embeddings: bool,
+            has_chunks: bool,
         }
 
         let rows: Vec<BlobRow> = sqlx::query_as(
@@ -354,7 +356,10 @@ impl PgVectorStore {
                 ci.metadata->>'commit_hash' AS blob_sha,
                 EXISTS(
                     SELECT 1 FROM embeddings e WHERE e.content_item_id = ci.id
-                ) AS has_embeddings
+                ) AS has_embeddings,
+                EXISTS(
+                    SELECT 1 FROM content_chunks c WHERE c.content_item_id = ci.id
+                ) AS has_chunks
             FROM content_items ci
             WHERE ci.source_id = $1
             "#,
@@ -371,10 +376,63 @@ impl PgVectorStore {
                     crate::content::IndexedBlob {
                         blob_sha: row.blob_sha,
                         has_embeddings: row.has_embeddings,
+                        has_chunks: row.has_chunks,
                     },
                 )
             })
             .collect())
+    }
+
+    /// The files of `source_id` whose chunks are stored but not embedded
+    pub async fn unembedded(&self, source_id: Uuid) -> Result<Vec<Unembedded>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"
+            SELECT ci.id, ci.uri
+            FROM content_items ci
+            WHERE ci.source_id = $1
+              AND COALESCE(ci.metadata_only, FALSE) = FALSE
+              AND EXISTS (SELECT 1 FROM content_chunks c WHERE c.content_item_id = ci.id)
+              AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.content_item_id = ci.id)
+            ORDER BY ci.uri
+            "#,
+        )
+        .bind(source_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, uri)| Unembedded { id, uri })
+            .collect())
+    }
+
+    /// The stored chunks of a content item, in order
+    pub async fn content_chunks(&self, content_item_id: Uuid) -> Result<Vec<ContentChunk>> {
+        let rows: Vec<(Uuid, i32, String, i32, i32, i32)> = sqlx::query_as(
+            r#"
+            SELECT id, chunk_index, text, token_count, start_offset, end_offset
+            FROM content_chunks
+            WHERE content_item_id = $1
+            ORDER BY chunk_index
+            "#,
+        )
+        .bind(content_item_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(id, chunk_index, text, token_count, start_offset, end_offset)| {
+                    Ok(ContentChunk {
+                        id,
+                        content_item_id,
+                        chunk_index: unsigned(chunk_index, "chunk_index")?,
+                        text,
+                        token_count: unsigned(token_count, "token_count")?,
+                        start_offset: unsigned(start_offset, "start_offset")?,
+                        end_offset: unsigned(end_offset, "end_offset")?,
+                    })
+                },
+            )
+            .collect()
     }
 
     /// Last persisted source version (tree SHA / fingerprint)
@@ -484,6 +542,11 @@ impl PgVectorStore {
 }
 
 /// Convert a vector to PostgreSQL vector string format
+fn unsigned(value: i32, column: &str) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| ContextError::Parse(format!("Invalid negative {column}: {value}")))
+}
+
 fn vector_to_pg_string(v: &[f32]) -> String {
     if v.is_empty() {
         return "[]".to_string();

@@ -704,3 +704,49 @@ async fn a_complete_listing_keeps_exactly_its_uris() {
         ["github://acme/widgets/listed.rs@main"]
     );
 }
+
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "PostgreSQL not available on this platform"
+)]
+async fn a_file_whose_embedding_failed_keeps_its_chunks_for_a_later_embedding() {
+    let pool = create_test_pool().await;
+    let store = PgVectorStore::new(pool.clone());
+    let source_id = insert_test_source(&pool).await;
+    let item = create_test_item(source_id);
+    let item_id = store.store_content_item(&item).await.unwrap();
+    let chunks = vec![
+        ContentChunk::new(item_id, 0, "first", 0, 5),
+        ContentChunk::new(item_id, 1, "second", 5, 11),
+    ];
+    store
+        .replace_content_chunks(item_id, &chunks)
+        .await
+        .unwrap();
+
+    let blob = &store.list_indexed_blobs(source_id).await.unwrap()[&item.uri];
+    assert!(blob.has_chunks);
+    assert!(!blob.has_embeddings);
+    let unembedded = store.unembedded(source_id).await.unwrap();
+    assert_eq!(unembedded.len(), 1);
+    assert_eq!(unembedded[0].id, item_id);
+    assert_eq!(unembedded[0].uri, item.uri);
+    assert_eq!(store.content_chunks(item_id).await.unwrap(), chunks);
+
+    store
+        .store_batch(&[create_test_embedding(
+            chunks[0].id,
+            item_id,
+            source_id,
+            1024,
+        )])
+        .await
+        .unwrap();
+    assert!(
+        store.unembedded(source_id).await.unwrap().is_empty(),
+        "an embedded file is not embedded again"
+    );
+
+    store.delete_by_source(source_id).await.unwrap();
+}
