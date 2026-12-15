@@ -126,6 +126,12 @@
   margin-top: var(--ui-space-2);
 }
 
+.chat-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-0-5);
+}
+
 .chat-group-header {
   position: sticky;
   top: 0;
@@ -135,15 +141,67 @@
   align-items: center;
   height: var(--ui-control-height-sm);
   margin: 0;
-  padding: 0 var(--ui-space-3);
-  overflow: hidden;
   background: var(--ui-bg-base);
   color: var(--ui-text-muted);
   font-size: var(--ui-text-2xs);
   font-weight: 600;
-  line-height: var(--ui-control-height-sm);
+}
+
+/* The whole header row is the collapse control, so it carries the padding the
+   header used to and fills the sticky box rather than sitting inside it. */
+.chat-group-toggle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: var(--ui-space-1);
+  height: 100%;
+  padding: 0 var(--ui-space-3);
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-group-toggle:hover {
+  background: var(--ui-bg-hover);
+  color: var(--ui-text-primary);
+}
+
+.chat-group-chevron {
+  flex-shrink: 0;
+  width: 0.75rem;
+  height: 0.75rem;
+  transform: rotate(90deg);
+  transition: transform var(--ui-duration-fast) var(--ui-ease-out);
+}
+
+.chat-group-toggle[aria-expanded='false'] .chat-group-chevron {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-group-chevron {
+    transition: none;
+  }
+}
+
+.chat-group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-group-count {
+  flex-shrink: 0;
+  color: var(--ui-text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
 }
 
 .chat-item {

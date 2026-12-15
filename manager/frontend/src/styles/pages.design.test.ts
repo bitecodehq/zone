@@ -93,6 +93,19 @@ describe('chats layout', () => {
     expect(rule(chats, '.chat-group')).not.toContain('overflow');
   });
 
+  it('makes the whole group header the collapse control, chevron and all', () => {
+    const toggle = rule(chats, '.chat-group-toggle');
+    expect(toggle).toContain('height: 100%');
+    expect(toggle).toContain('padding: 0 var(--ui-space-3)');
+    expect(toggle).toContain('cursor: pointer');
+    expect(rule(chats, '.chat-group-header')).not.toContain('padding');
+    expect(rule(chats, '.chat-group-label')).toContain('text-overflow: ellipsis');
+    expect(rule(chats, '.chat-group-chevron')).toContain('transform: rotate(90deg)');
+    expect(rule(chats, ".chat-group-toggle[aria-expanded='false'] .chat-group-chevron")).toContain(
+      'transform: none'
+    );
+  });
+
   it('uses the shared select trigger for every chat header select', () => {
     const trigger = rule(
       chats,

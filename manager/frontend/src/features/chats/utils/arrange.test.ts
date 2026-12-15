@@ -2,16 +2,20 @@ import { beforeEach, describe, expect, it } from 'bun:test';
 import type { Chat, ChatIndicator } from '../types';
 import {
   arrangeChats,
+  CHAT_COLLAPSED_STORAGE_KEY,
   CHAT_GROUP_STORAGE_KEY,
   CHAT_SORT_STORAGE_KEY,
   listSort,
   NO_PROJECT_LABEL,
+  pruneCollapsedGroups,
   readChatGroupBy,
   readChatSort,
+  readCollapsedChatGroups,
   SERVER_CHAT_SORT,
   UNKNOWN_PROJECT_LABEL,
   writeChatGroupBy,
   writeChatSort,
+  writeCollapsedChatGroups,
 } from './arrange';
 
 const now = new Date(2026, 9, 2, 15, 0, 0);
@@ -258,6 +262,76 @@ describe('chat arrange storage', () => {
     localStorage.setItem(CHAT_SORT_STORAGE_KEY, 'popular');
     expect(readChatGroupBy()).toBe('none');
     expect(readChatSort()).toBe('updated_desc');
+  });
+});
+
+describe('collapsed group storage', () => {
+  beforeEach(() => {
+    localStorage.removeItem(CHAT_COLLAPSED_STORAGE_KEY);
+  });
+
+  it('starts with nothing collapsed and round-trips the keys', () => {
+    expect([...readCollapsedChatGroups()]).toEqual([]);
+    writeCollapsedChatGroups(new Set(['project:alpha', 'date:2026-10-02']));
+    expect([...readCollapsedChatGroups()].sort()).toEqual(['date:2026-10-02', 'project:alpha']);
+  });
+
+  it('reads nothing collapsed from a value that is not a list of keys', () => {
+    localStorage.setItem(CHAT_COLLAPSED_STORAGE_KEY, '{"project:alpha":true}');
+    expect([...readCollapsedChatGroups()]).toEqual([]);
+    localStorage.setItem(CHAT_COLLAPSED_STORAGE_KEY, 'not json');
+    expect([...readCollapsedChatGroups()]).toEqual([]);
+  });
+
+  it('keeps only the string keys out of a mixed list', () => {
+    localStorage.setItem(CHAT_COLLAPSED_STORAGE_KEY, '["project:alpha",7,null]');
+    expect([...readCollapsedChatGroups()]).toEqual(['project:alpha']);
+  });
+});
+
+describe('pruneCollapsedGroups', () => {
+  const groups = arrangeChats(
+    [
+      chat({ id: 'today', title: 'Today', updated_at: iso(2026, 9, 2) }),
+      chat({ id: 'older', title: 'Older', updated_at: iso(2026, 8, 20) }),
+    ],
+    { groupBy: 'date', sort: 'updated_desc', now }
+  );
+
+  it('drops date keys for days the list no longer shows', () => {
+    const pruned = pruneCollapsedGroups(
+      new Set([...groups.map((group) => group.key), 'date:2026-01-01']),
+      groups,
+      'date'
+    );
+    expect([...pruned].sort()).toEqual(groups.map((group) => group.key).sort());
+  });
+
+  it('keeps project keys, which outlive the grouping they were made under', () => {
+    const pruned = pruneCollapsedGroups(
+      new Set(['project:alpha', 'project:none', 'date:2026-01-01']),
+      groups,
+      'date'
+    );
+    expect([...pruned].sort()).toEqual(['project:alpha', 'project:none']);
+  });
+
+  it('drops nothing while the groups on hand are not keyed by date', () => {
+    const collapsed = new Set(['project:alpha', 'date:2026-01-01']);
+    expect([...pruneCollapsedGroups(collapsed, [], 'project')].sort()).toEqual([
+      'date:2026-01-01',
+      'project:alpha',
+    ]);
+    expect([...pruneCollapsedGroups(collapsed, [], 'none')].sort()).toEqual([
+      'date:2026-01-01',
+      'project:alpha',
+    ]);
+  });
+
+  it('does not mutate the set it was given', () => {
+    const collapsed = new Set(['date:2026-01-01']);
+    pruneCollapsedGroups(collapsed, groups, 'date');
+    expect([...collapsed]).toEqual(['date:2026-01-01']);
   });
 });
 
