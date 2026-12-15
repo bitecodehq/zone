@@ -126,6 +126,12 @@
   margin-top: var(--ui-space-2);
 }
 
+.chat-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-0-5);
+}
+
 .chat-group-header {
   position: sticky;
   top: 0;

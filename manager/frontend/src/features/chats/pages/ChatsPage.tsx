@@ -1372,6 +1372,7 @@ export default function ChatsPage() {
                           type="button"
                           className="chat-group-toggle"
                           aria-expanded={!collapsed}
+                          aria-controls={`chat-group-list-${group.key}`}
                           aria-label={`${group.label}, ${group.chats.length}`}
                           onClick={() => toggleGroup(group.key)}
                         >
@@ -1390,7 +1391,11 @@ export default function ChatsPage() {
                         </button>
                       </h2>
                     ) : null}
-                    {collapsed ? null : group.chats.map(renderChatItem)}
+                    {collapsed ? null : (
+                      <div className="chat-group-list" id={`chat-group-list-${group.key}`}>
+                        {group.chats.map(renderChatItem)}
+                      </div>
+                    )}
                   </div>
                 );
               })
