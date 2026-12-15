@@ -14,9 +14,11 @@ interface GitHubSectionBodyProps {
   apps: GitHubApp[];
   installationsOf: (app: GitHubApp) => GitHubInstallation[];
   installingId: string | null;
+  refreshing: boolean;
   addingAccount: boolean;
   connectAnotherRef: RefObject<HTMLButtonElement | null>;
   onRetry: () => void;
+  onRefresh: () => void;
   onRegister: (owner: string | null) => Promise<GitHubAppRegistration>;
   onFinishInstalling: (app: GitHubApp) => void;
   onRemove: (app: GitHubApp) => void;
@@ -32,9 +34,11 @@ export function GitHubSectionBody({
   apps,
   installationsOf,
   installingId,
+  refreshing,
   addingAccount,
   connectAnotherRef,
   onRetry,
+  onRefresh,
   onRegister,
   onFinishInstalling,
   onRemove,
@@ -90,6 +94,9 @@ export function GitHubSectionBody({
       )}
       {canManage && connected && !addingAccount && (
         <div className="github-section-actions">
+          <Button variant="ghost" size="sm" loading={refreshing} onClick={onRefresh}>
+            Refresh accounts
+          </Button>
           <Button ref={connectAnotherRef} variant="secondary" size="sm" onClick={onConnectAnother}>
             Connect another account
           </Button>

@@ -625,6 +625,105 @@ describe('GitHubSection', () => {
     });
   });
 
+  describe('refreshing accounts', () => {
+    async function refreshButton(): Promise<HTMLElement> {
+      await findRow('acme');
+      return screen.getByRole('button', { name: 'Refresh accounts' });
+    }
+
+    it('asks GitHub what it holds now and says the accounts were refreshed', async () => {
+      connection = { apps: [acme], installations: [] };
+      renderSection();
+
+      fireEvent.click(await refreshButton());
+
+      await findByRoleContaining('status', 'GitHub accounts refreshed.');
+      expect(githubApi.syncInstallations).toHaveBeenCalledTimes(1);
+      expect(githubApi.syncInstallations).toHaveBeenCalledWith(ORGANIZATION_ID);
+    });
+
+    it('finishes a row whose installation was approved on GitHub after the fact', async () => {
+      connection = { apps: [acme], installations: [] };
+      const approved = installation('inst-approved', acme.id, '2026-10-06T00:00:00Z');
+      githubApi.syncInstallations.mockImplementation(async () => {
+        connection = { apps: [acme], installations: [approved] };
+      });
+      renderSection();
+
+      const row = await findRow('acme');
+      expect(within(row).getByText('Installation not finished')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh accounts' }));
+
+      await waitFor(() => {
+        expect(within(row).queryByText('Installation not finished')).toBeNull();
+      });
+      expect(within(row).getByRole('link', { name: 'Configure on GitHub' })).toHaveAttribute(
+        'href',
+        approved.html_url
+      );
+      expect(within(row).queryByRole('button', { name: 'Finish installing' })).toBeNull();
+    });
+
+    it('shows the refresh as busy until it settles', async () => {
+      connection = { apps: [acme], installations: [] };
+      let settle = () => {};
+      githubApi.syncInstallations.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            settle = resolve;
+          })
+      );
+      renderSection();
+
+      fireEvent.click(await refreshButton());
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Refresh accounts' })).toBeDisabled();
+      });
+
+      await act(async () => {
+        settle();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Refresh accounts' })).toBeEnabled();
+      });
+    });
+
+    it('reports a failed refresh and drops the earlier success notice', async () => {
+      connection = { apps: [acme], installations: [] };
+      renderSection();
+
+      fireEvent.click(await refreshButton());
+      await findByRoleContaining('status', 'GitHub accounts refreshed.');
+
+      githubApi.syncInstallations.mockRejectedValue(
+        new Error('Failed to refresh GitHub accounts: 502')
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh accounts' }));
+
+      await findByRoleContaining('alert', 'Failed to refresh GitHub accounts: 502');
+      expect(screen.queryByText('GitHub accounts refreshed.')).toBeNull();
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Refresh accounts' })).toBeEnabled();
+      });
+    });
+
+    it('offers no refresh while the connect form is open', async () => {
+      connection = {
+        apps: [acme],
+        installations: [installation('inst-acme', acme.id, '2026-10-02T00:00:00Z')],
+      };
+      renderSection();
+      await findRow('acme');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Connect another account' }));
+
+      expect(screen.queryByRole('button', { name: 'Refresh accounts' })).toBeNull();
+    });
+  });
+
   describe('removing an account', () => {
     const active = installation('inst-active', acme.id, '2026-10-02T00:00:00Z');
     const revoked = installation('inst-revoked', acme.id, '2026-10-03T00:00:00Z', {
