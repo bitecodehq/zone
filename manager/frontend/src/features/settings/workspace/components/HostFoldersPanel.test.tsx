@@ -26,6 +26,7 @@ describe('HostFoldersPanel', () => {
     mockClient.getHostMounts.mockResolvedValue({
       in_container: true,
       host_root: '/Users/jake/Local',
+      host_roots: ['/Users/jake/Local'],
       container_root: '/host',
       ready: true,
       hint: 'Folders must live under /Users/jake/Local.',
@@ -58,6 +59,25 @@ describe('HostFoldersPanel', () => {
     expect(onSaved).toHaveBeenCalled();
     expect(await screen.findByText(/Visible as/)).toBeInTheDocument();
     expect(screen.getByText('/host/jbs')).toBeInTheDocument();
+  });
+
+  it('names every host root and places the first one in the placeholder', async () => {
+    mockClient.getHostMounts.mockResolvedValue({
+      in_container: true,
+      host_root: '/Users/jake/Local',
+      host_roots: ['/Users/jake/Local', '/Volumes/Work'],
+      container_root: '/host',
+      ready: true,
+      hint: 'Folders must live under /Users/jake/Local or /Volumes/Work.',
+    });
+    render(<HostFoldersPanel workspaceId="ws-1" orgId="org-1" />);
+    expect(
+      await screen.findByText('Folders must live under /Users/jake/Local or /Volumes/Work.')
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Folder 1')).toHaveAttribute(
+      'placeholder',
+      '/Users/jake/Local/my-project'
+    );
   });
 
   it('skips when asked', async () => {

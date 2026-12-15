@@ -1025,8 +1025,16 @@
   height: var(--ui-space-3);
 }
 
+/* A pasted report carries tokens no line break fits: an IP list, a header
+   dump, a URL. `break-word` wraps one but still counts it whole towards the
+   bubble's intrinsic width, and the reader's bubble is sized to its content
+   and aligned to the end, so a bubble wider than the thread spills off the
+   start edge where nothing can scroll it back. `anywhere` lets that width
+   ignore the token, and the cap keeps anything else inside the frame. */
 .message-content {
-  word-wrap: break-word;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .handover-notice {

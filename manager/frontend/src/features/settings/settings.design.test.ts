@@ -78,19 +78,35 @@ describe('settings surfaces', () => {
     );
   });
 
-  it('lays the shell out as a sticky nav column beside the content', () => {
+  it('lays the shell out as a nav column beside the content', () => {
     const layout = rule(shell, '.settings-layout');
     expect(layout).toContain('display: grid');
     expect(layout).toContain('grid-template-columns: var(--settings-nav-width) minmax(0, 1fr)');
-    const nav = rule(shell, '.settings-shell .settings-nav');
-    expect(nav).toContain('position: sticky');
-    expect(nav).toContain('top: 0');
   });
 
-  it('stacks the shell into one column and unpins the nav on a phone', () => {
+  it('scrolls the nav and the content apart instead of scrolling the page body', () => {
+    expect(rule(shell, '.settings-shell .page-body:has(> .settings-layout)')).toContain(
+      'overflow: hidden'
+    );
+    expect(rule(shell, '.settings-layout')).toContain('height: 100%');
+    const columns = rule(
+      shell,
+      '.settings-layout > .settings-sidebar, .settings-layout > .settings-content'
+    );
+    expect(columns).toContain('overflow-y: auto');
+    expect(columns).toContain('min-height: 0');
+  });
+
+  it('stacks the shell into one column and scrolls it as one page on a phone', () => {
     const phone = media(shell, '(max-width: 768px)');
     expect(rule(phone, '.settings-layout')).toContain('grid-template-columns: minmax(0, 1fr)');
-    expect(rule(phone, '.settings-shell .settings-nav')).toContain('position: static');
+    expect(rule(phone, '.settings-layout')).toContain('height: auto');
+    expect(
+      rule(phone, '.settings-layout > .settings-sidebar, .settings-layout > .settings-content')
+    ).toContain('overflow: visible');
+    expect(rule(phone, '.settings-shell .page-body:has(> .settings-layout)')).toContain(
+      'overflow-y: auto'
+    );
   });
 
   it('draws an inherited field as one control-height row', () => {

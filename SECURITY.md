@@ -2,13 +2,17 @@
 
 ## Host folder mounts
 
-Compose bind-mounts `ZONE_HOST_ROOT` at `/host` in the manager. Workspace
-**Folders** (and the first-run setup step) store host paths under that root;
-chat tools then open the matching `/host/...` path as the `zone` user. Mounting
-`$HOME` makes every file under home reachable from any chat in any workspace.
-Pick the smallest parent that covers the folders you will select. Recreate the
-manager after changing `ZONE_HOST_ROOT`. An empty value mounts
-`./.zone/host-empty`, so nothing on the host is visible until a root is set.
+Compose bind-mounts `ZONE_HOST_ROOT` at `/host` in the manager, and
+`ZONE_HOST_ROOT_2` through `ZONE_HOST_ROOT_4` at `/host2`, `/host3` and
+`/host4`. Workspace **Folders** (and the first-run setup step) store host paths
+under those roots; chat tools then open the matching `/host...` path as the
+`zone` user. Every root is reachable from any chat in any workspace, so
+mounting `$HOME` makes every file under home reachable, and `/` makes the
+machine reachable. Pick the smallest parents that cover the folders you will
+select — several narrow roots give a smaller blast radius than one wide one.
+Recreate the manager after changing any of them. An empty value mounts
+`./.zone/host-empty`, so nothing on the host is visible through a slot until a
+root is set.
 
 ## Docker Socket Access (Traefik)
 

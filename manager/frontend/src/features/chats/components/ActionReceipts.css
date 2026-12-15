@@ -101,9 +101,11 @@
   line-height: var(--ui-space-4);
 }
 
-.action-receipt-meta > * + *::before {
+/* The separator belongs to the item before it, not the one after: inside the
+   link it would take the link's colour and underline along with it. */
+.action-receipt-meta > *:not(:last-child)::after {
   content: '·';
-  margin-right: var(--ui-space-1);
+  margin-left: var(--ui-space-1);
 }
 
 .action-receipt-link {
