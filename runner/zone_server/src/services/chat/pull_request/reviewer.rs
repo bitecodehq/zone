@@ -10,7 +10,11 @@
 
 use std::time::Duration;
 
-use abnegate_vcs::{CommitSha, IssueComment};
+use abnegate_secret::SecretValue;
+use abnegate_vcs::{
+    ChangedFile, CommitSha, IssueComment, PullRequestError, PullRequestReference,
+    PullRequestService,
+};
 use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -30,6 +34,7 @@ use crate::services::github::readiness::{ReviewComment, ReviewSignals};
 use crate::services::policy::{Background, Subject};
 use crate::state::AppState;
 use crate::workers::auto_project::pipeline::{Attempt, Next, recover};
+use crate::workers::auto_project::review::chunks::{self, NOT_ACCEPTABLE};
 use crate::workers::auto_project::review::model::{self, Author, Unavailable, Venue};
 use crate::workers::auto_project::review::outage::Outages;
 use crate::workers::auto_project::review::{self, Assignment, ReviewRequest};
@@ -40,8 +45,12 @@ pub const PULL_REQUEST_REVIEW: &str = "pull_request_review";
 /// The account GitHub Actions workflows comment as.
 const WORKFLOWS: &str = "github-actions";
 
-/// Bytes of diff a reviewer is shown, as many as the pipeline shows its own.
+/// Bytes of diff one review reads, as many as the pipeline shows its own.
 const DIFF_BYTES: usize = 60_000;
+
+/// Reviews one head's diff may be split across when it is larger than one of
+/// them reads, as many as the pipeline allows its own.
+const DIFF_PARTS: usize = 8;
 
 /// How often a running review says it is still running.
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -288,11 +297,11 @@ async fn material(
             .github()
             .retrying(state.db(), credential, |token| async move {
                 let pull = service.fetch_pull(reference, &token).await?;
-                let diff = service.fetch_diff(reference, &token, DIFF_BYTES).await?;
                 let files = service
                     .fetch_files(reference, &token)
                     .await
                     .unwrap_or_default();
+                let diff = reviewed(service, reference, &token, &files).await?;
                 Ok::<_, Error>((pull, diff, files, token))
             })
             .await?
@@ -302,9 +311,35 @@ async fn material(
         reference,
         token,
         pull,
-        diff: diff.text,
+        diff,
         files,
     })
+}
+
+/// The diff of the pull request at `reference`, read as far as the reviews of
+/// it can hold between them.
+///
+/// GitHub refuses the diff of a pull request past twenty thousand lines
+/// outright, with 406 and nothing to read. It still serves the per-file
+/// patches, so that refusal falls back to a diff assembled from the `files`
+/// already listed rather than leaving the head with no review at all.
+async fn reviewed(
+    service: &PullRequestService,
+    reference: &PullRequestReference,
+    token: &SecretValue,
+    files: &[ChangedFile],
+) -> Result<String, Error> {
+    match service
+        .fetch_diff(reference, token, DIFF_BYTES * DIFF_PARTS)
+        .await
+    {
+        Ok(excerpt) => Ok(excerpt.to_string()),
+        Err(PullRequestError::Refused {
+            status: NOT_ACCEPTABLE,
+            ..
+        }) => Ok(chunks::assembled(files)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// One review of `material` by a model other than `author` when there is one,
@@ -352,7 +387,7 @@ async fn judge(
         {
             return Err(reason.to_string());
         }
-        let outcome = review::run(
+        let outcome = review::run_chunked(
             &venue.endpoint,
             venue.backend.clone(),
             material.service.clone(),
@@ -371,6 +406,8 @@ async fn judge(
                 token: material.token.clone(),
                 reference: material.reference.clone(),
             },
+            DIFF_BYTES,
+            DIFF_PARTS,
         )
         .await;
         let error = match outcome {
@@ -757,6 +794,50 @@ mod tests {
             "an unreviewed head is not held back"
         );
         assert_eq!(super::super::held::holding(&ready), None);
+    }
+
+    #[tokio::test]
+    async fn a_diff_github_will_not_render_is_reviewed_from_each_files_patch() {
+        use abnegate_vcs::FileStatus;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/pulls/7"))
+            .and(header("Accept", "application/vnd.github.diff"))
+            .respond_with(ResponseTemplate::new(406).set_body_json(serde_json::json!({
+                "message": "Sorry, the diff exceeded the maximum number of lines (20000)"
+            })))
+            .mount(&server)
+            .await;
+        let service = PullRequestService::standing_in_for("github.com", &server.uri())
+            .expect("a stand-in for GitHub");
+        let reference = service
+            .pull_request("https://github.com/acme/widgets/pull/7")
+            .expect("a pull request URL");
+        let files = vec![
+            ChangedFile::new("src/cart.ts", FileStatus::Modified, 1, 0)
+                .with_patch("@@ -1 +1,2 @@\n context\n+export const total = 0;"),
+            ChangedFile::new("assets/logo.png", FileStatus::Added, 0, 0),
+        ];
+
+        let diff = reviewed(&service, &reference, &SecretValue::new("token"), &files)
+            .await
+            .expect("a diff assembled from the patches GitHub still serves");
+
+        assert!(
+            diff.contains("diff --git a/src/cart.ts b/src/cart.ts"),
+            "the refused diff is rebuilt from the per-file patches: {diff}"
+        );
+        assert!(
+            diff.contains("+export const total = 0;"),
+            "the patch itself reaches the reviewer: {diff}"
+        );
+        assert!(
+            diff.contains("GitHub sent no hunks for this file"),
+            "a file GitHub sent no patch for is still named: {diff}"
+        );
     }
 
     fn material() -> Material {
