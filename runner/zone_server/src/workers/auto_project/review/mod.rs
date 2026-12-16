@@ -7,6 +7,7 @@
 
 pub mod assignment;
 pub mod bots;
+pub mod chunks;
 pub mod model;
 pub mod outage;
 pub mod prompt;
@@ -145,6 +146,67 @@ pub struct ReviewRequest<'a> {
     pub same_model: bool,
     pub token: SecretValue,
     pub reference: PullRequestReference,
+}
+
+/// Run the review of `request` on `endpoint`, over as many reviews as its
+/// diff needs, and return the one verdict they reach.
+///
+/// GitHub will not render the diff of a very large pull request at all, and a
+/// diff it does render can still be larger than one review holds, so a diff
+/// over `budget` bytes is cut into pieces and each piece reviewed on its own
+/// by the same model. At most `parts` of them are read: a diff that needs more
+/// says in its summary how much of itself was judged, so a verdict never
+/// claims to have read more than it did. A diff within `budget` is exactly one
+/// review, the one [`run`] runs.
+///
+/// The first piece that fails fails the review, so a round that cannot finish
+/// is retried as a round rather than recorded half-read.
+pub async fn run_chunked(
+    endpoint: &Endpoint,
+    backend: LlmBackend,
+    pr: PullRequestService,
+    request: ReviewRequest<'_>,
+    budget: usize,
+    parts: usize,
+) -> Result<Verdict, ReviewError> {
+    let pieces = chunks::split(&request.diff, budget);
+    if pieces.len() <= 1 {
+        return run(endpoint, backend, pr, request).await;
+    }
+    let of = pieces.len();
+    let read = of.min(parts.max(1));
+    let mut verdicts = Vec::with_capacity(read);
+    for piece in pieces.into_iter().take(read) {
+        verdicts.push(
+            run(
+                endpoint,
+                backend.clone(),
+                pr.clone(),
+                ReviewRequest {
+                    task: request.task,
+                    brief: request.brief,
+                    brief_chars: request.brief_chars,
+                    pull: request.pull,
+                    diff: piece,
+                    files: request.files.clone(),
+                    open: request.open,
+                    prior: request.prior,
+                    round: request.round,
+                    reviewer: request.reviewer.clone(),
+                    same_model: request.same_model,
+                    token: request.token.clone(),
+                    reference: request.reference.clone(),
+                },
+            )
+            .await?,
+        );
+    }
+    let mut verdict = chunks::merge(verdicts, request.round)
+        .ok_or_else(|| ReviewError::Unparseable("the review read no part of the diff".into()))?;
+    if read < of {
+        verdict.summary = chunks::unread(&verdict.summary, read, of);
+    }
+    Ok(verdict)
 }
 
 /// Run one review on `endpoint` and return its verdict.

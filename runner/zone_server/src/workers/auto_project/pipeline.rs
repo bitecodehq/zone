@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use abnegate_secret::SecretValue;
+use abnegate_vcs::ChangedFile;
 use abnegate_vcs::ChecksOutcome;
 use abnegate_vcs::CommitSha;
 use abnegate_vcs::ConflictError;
@@ -60,6 +61,8 @@ use super::review::Outcome;
 use super::review::ReviewError;
 use super::review::ReviewRequest;
 use super::review::bots;
+use super::review::chunks;
+use super::review::chunks::NOT_ACCEPTABLE;
 use super::review::model;
 use super::review::model::Author;
 use super::review::model::Unavailable;
@@ -73,8 +76,11 @@ use super::summary;
 /// to another reviewer, and a model that cannot answer is reviewing nothing.
 const MAX_VERDICTLESS_ROUNDS: usize = 2;
 
-/// Bytes of diff a reviewer is shown.
+/// Bytes of diff one review reads.
 const DIFF_BYTES: usize = 60_000;
+/// Reviews one head's diff may be split across when it is larger than one of
+/// them reads.
+const DIFF_PARTS: usize = 8;
 /// Paths the merge notice names.
 const TOP_PATHS: usize = 8;
 
@@ -796,16 +802,15 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
         {
             return step.pause(reason).await;
         }
-        let diff = pr
-            .fetch_diff(&step.reference, &step.token, DIFF_BYTES)
-            .await
-            .map_err(|error| error.to_string())?;
         let files = pr
             .fetch_files(&step.reference, &step.token)
             .await
             .unwrap_or_default();
+        let diff = reviewed(pr, &step.reference, &step.token, &files)
+            .await
+            .map_err(|error| error.to_string())?;
         let open = auto_projects::open_findings_of(&rows);
-        let outcome = review::run(
+        let outcome = review::run_chunked(
             &venue.endpoint,
             venue.backend,
             pr.clone(),
@@ -814,7 +819,7 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
                 brief: step.drive.project.brief.as_ref(),
                 brief_chars: step.drive.config.brief_chars,
                 pull: &pull,
-                diff: diff.to_string(),
+                diff,
                 files,
                 open: &open,
                 prior: &rows,
@@ -824,6 +829,8 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
                 token: step.token.clone(),
                 reference: step.reference.clone(),
             },
+            DIFF_BYTES,
+            DIFF_PARTS,
         )
         .await;
         if !matches!(outcome, Err(ReviewError::Unreachable(_))) {
@@ -956,6 +963,40 @@ async fn awaiting_reviews(step: &Step<'_>) -> Result<(), String> {
             }
             step.set(Stage::Fixing, Some(&reason)).await
         }
+    }
+}
+
+/// The diff of the pull request at `reference`, read as far as the reviews of
+/// it can hold between them.
+///
+/// GitHub refuses the diff of a pull request past twenty thousand lines
+/// outright, with 406 and nothing to read. It still serves the per-file
+/// patches, so that refusal falls back to a diff assembled from the `files`
+/// already listed rather than leaving the head unreviewed and so unmergeable.
+async fn reviewed(
+    pr: &PullRequestService,
+    reference: &PullRequestReference,
+    token: &SecretValue,
+    files: &[ChangedFile],
+) -> Result<String, PullRequestError> {
+    match pr
+        .fetch_diff(reference, token, DIFF_BYTES * DIFF_PARTS)
+        .await
+    {
+        Ok(excerpt) => Ok(excerpt.to_string()),
+        Err(PullRequestError::Refused {
+            status: NOT_ACCEPTABLE,
+            ..
+        }) => {
+            tracing::info!(
+                repository = %reference.repository(),
+                number = reference.number(),
+                files = files.len(),
+                "GitHub would not render the whole diff; reviewing the per-file patches instead"
+            );
+            Ok(chunks::assembled(files))
+        }
+        Err(error) => Err(error),
     }
 }
 
