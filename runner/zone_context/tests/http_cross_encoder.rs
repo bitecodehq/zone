@@ -1,8 +1,6 @@
 //! The HTTP cross-encoder over abnegate-llm's rerank provider, against a
 //! mocked rerank endpoint.
 
-use std::net::TcpListener;
-
 use serde_json::Value;
 use serde_json::json;
 use wiremock::Mock;
@@ -23,7 +21,6 @@ const DOCUMENTS: [&str; 2] = [
     "fn should_skip_blob(uri: &str, sha: &str) -> bool",
     "generic authentication helper with a login form",
 ];
-const LOOPBACK: &str = "127.0.0.1:0";
 const FOUND: u16 = 302;
 const SERVICE_UNAVAILABLE: u16 = 503;
 const REQUEST_PREFIX: &str = "rerank request: ";
@@ -55,11 +52,11 @@ fn rerank_url(server: &MockServer) -> String {
     format!("{}{RERANK_PATH}", server.uri())
 }
 
+/// A loopback port in the privileged range (1-1023) is never handed out by the OS's
+/// ephemeral port allocator, so unlike a bind-then-drop port this can't be raced by
+/// another test's listener grabbing it first; nothing here can ever be listening on it.
 fn closed_url() -> String {
-    let listener = TcpListener::bind(LOOPBACK).expect("bind a loopback port");
-    let address = listener.local_addr().expect("read the bound address");
-    drop(listener);
-    format!("http://{address}/rerank")
+    "http://127.0.0.1:1/rerank".to_string()
 }
 
 fn encoder(url: &str) -> HttpCrossEncoder {
