@@ -1246,6 +1246,72 @@ describe('ChatsPage', () => {
       expect(await screen.findByText('No messages yet')).toBeInTheDocument();
     });
 
+    it('focuses the composer of the chat it created so the first message can be typed', async () => {
+      const created = {
+        id: 'chat-fresh',
+        title: 'New chat',
+        model_name: 'auto',
+        archived: false,
+        agent_enabled: false,
+        created_at: '2024-01-05T00:00:00Z',
+        updated_at: '2024-01-05T00:00:00Z',
+      };
+      mockCreateChat.mockResolvedValueOnce(created);
+      mockClient.getChat.mockResolvedValue({ ...created, messages: [] });
+      renderChatsPage();
+
+      fireEvent.click((await screen.findAllByRole('button', { name: 'New chat' }))[0]);
+
+      await waitFor(() =>
+        expect(document.activeElement).toBe(
+          screen.getByPlaceholderText('Type a message, or drop a file...')
+        )
+      );
+    });
+
+    it('gives up the focus of a new chat that was left before it loaded', async () => {
+      const created: Chat = { ...mockChats[1]!, id: 'chat-fresh', title: 'Fresh chat' };
+      mockCreateChat.mockResolvedValueOnce(created);
+      const loaded: ChatWithMessages = { ...created, messages: [] };
+      let arrive: ((chat: ChatWithMessages) => void) | undefined;
+      const slow = new Promise<ChatWithMessages>((resolve) => {
+        arrive = resolve;
+      });
+      let reads = 0;
+      mockClient.getChat.mockImplementation(async (id: string) => {
+        if (id !== created.id) return mockChatWithMessages;
+        reads += 1;
+        return reads === 1 ? slow : loaded;
+      });
+      renderChatsPage();
+
+      fireEvent.click((await screen.findAllByRole('button', { name: 'New chat' }))[0]);
+      await waitFor(() => expect(mockClient.getChat).toHaveBeenCalledWith(created.id));
+
+      // Left for another chat before its transcript ever arrived.
+      fireEvent.click(await screen.findByText('Chat 1'));
+      await screen.findByText('Hi there!');
+      arrive?.(loaded);
+
+      // Opening it again is a switch like any other.
+      fireEvent.click(await screen.findByText('Fresh chat'));
+      await screen.findByRole('heading', { name: 'No messages yet' });
+      expect(document.activeElement).not.toBe(
+        screen.getByPlaceholderText('Type a message, or drop a file...')
+      );
+    });
+
+    it('does not steal focus when opening an existing chat from the list', async () => {
+      renderChatsPage();
+
+      fireEvent.click(await screen.findByText('Chat 1'));
+
+      await screen.findByText('Hi there!');
+      expect(document.activeElement).not.toBe(
+        screen.getByPlaceholderText('Type a message, or drop a file...')
+      );
+    });
+
     it('repeats the settings of the chat created last, read afresh on the click', async () => {
       mockGetWorkspaceChatProviders.mockResolvedValue({
         default: selfHostedOffer,
