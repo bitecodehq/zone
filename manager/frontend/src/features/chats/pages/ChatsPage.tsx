@@ -347,8 +347,8 @@ export default function ChatsPage() {
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const messageInputRef = useRef<HTMLTextAreaElement>(null);
-  // The chat `+` has just created, which is waiting on its first message: its
-  // composer takes focus as soon as the new chat is on screen.
+  // The chat `+` just created, still waiting for its first message: its
+  // composer takes focus once that chat is on screen.
   const focusComposerFor = useRef<string | null>(null);
 
   // Only render a conversation that matches the current selection so a
